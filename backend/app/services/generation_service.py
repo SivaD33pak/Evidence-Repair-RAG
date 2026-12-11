@@ -199,6 +199,8 @@ class GenerationService:
         query: str,
         top_k: int | None = None,
         strategy: str = "vector",
+        rerank: bool | None = None,
+        initial_top_k: int | None = None,
         use_extractive_fallback: bool = True,
     ) -> GenerationResponse:
         """Retrieve relevant passages and generate a grounded answer via Ollama or fallback."""
@@ -207,13 +209,20 @@ class GenerationService:
             raise ValueError("Query must not be empty.")
 
         clean_strategy = strategy.strip() if strategy else ""
-        resolved_top_k = get_settings().default_top_k if top_k is None else top_k
+        settings = get_settings()
+        use_rerank = settings.reranking_enabled if rerank is None else rerank
+        default_k = settings.final_top_k if use_rerank else settings.default_top_k
+        resolved_top_k = default_k if top_k is None else top_k
 
         retrieval_results = self.retrieval_service.search(
             query=clean_query,
             strategy=clean_strategy,
             top_k=resolved_top_k,
+            rerank=use_rerank,
+            initial_top_k=initial_top_k,
         )
+        was_reranked = any(result.reranked for result in retrieval_results)
+        reranker_model = self.retrieval_service.reranker_model_name if was_reranked else None
 
         if not retrieval_results:
             return GenerationResponse(
@@ -226,6 +235,8 @@ class GenerationService:
                 retrieval_results=[],
                 generation_model="unavailable",
                 fallback_used=False,
+                reranked=False,
+                reranker_model=None,
                 error_message=None,
                 notice=(
                     "No indexed passages were retrieved for this query; upload and index "
@@ -245,6 +256,8 @@ class GenerationService:
                 retrieval_results=retrieval_results,
                 generation_model=model_used,
                 fallback_used=False,
+                reranked=was_reranked,
+                reranker_model=reranker_model,
                 error_message=None,
                 notice=None,
             )
@@ -261,6 +274,8 @@ class GenerationService:
                     retrieval_results=retrieval_results,
                     generation_model="extractive_fallback",
                     fallback_used=True,
+                    reranked=was_reranked,
+                    reranker_model=reranker_model,
                     error_message=str(exc),
                     notice=(
                         "Ollama was unavailable; returning an extractive fallback from the "
@@ -275,6 +290,8 @@ class GenerationService:
                 retrieval_results=retrieval_results,
                 generation_model="unavailable",
                 fallback_used=False,
+                reranked=was_reranked,
+                reranker_model=reranker_model,
                 error_message=str(exc),
                 notice=(
                     "Ollama was unavailable and extractive fallback is disabled. "

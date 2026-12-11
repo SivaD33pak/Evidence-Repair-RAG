@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from backend.app.config import get_settings
 from backend.app.schemas.retrieval import RetrievalResult
 from backend.app.services.embedding_service import EmbeddingService
+from backend.app.services.reranking_service import RerankingError, RerankingService
 from backend.app.services.vector_store import VectorStore
 
 
@@ -55,34 +56,95 @@ class VectorRetriever(BaseRetriever):
 class RetrievalService:
     """Coordinator dispatching retrieval requests across registered strategies."""
 
-    def __init__(self, retrievers: dict[str, BaseRetriever]) -> None:
+    def __init__(
+        self,
+        retrievers: dict[str, BaseRetriever],
+        reranking_service: RerankingService | None = None,
+    ) -> None:
         if not retrievers:
             raise ValueError("RetrievalService requires at least one retriever.")
         self._retrievers = retrievers
+        self._reranking_service = reranking_service
 
     @property
     def supported_strategies(self) -> list[str]:
         """Return sorted list of registered retrieval strategy names."""
         return sorted(self._retrievers.keys())
 
+    @property
+    def reranker_model_name(self) -> str | None:
+        """Return the configured reranker model name if a RerankingService is attached."""
+        if self._reranking_service is None:
+            return None
+        return self._reranking_service.model_name
+
+    def rerank_candidates(
+        self,
+        query: str,
+        candidate_chunks: list[RetrievalResult],
+        top_k: int | None = None,
+    ) -> list[RetrievalResult]:
+        """Rerank an explicit list of candidate passages using the configured reranker."""
+        if self._reranking_service is None:
+            raise RerankingError(
+                "Reranking was requested, but no RerankingService is configured."
+            )
+        return self._reranking_service.rerank(
+            query=query,
+            candidate_chunks=candidate_chunks,
+            top_k=top_k,
+        )
+
     def search(
         self,
         query: str,
         strategy: str = "vector",
         top_k: int | None = None,
+        rerank: bool | None = None,
+        initial_top_k: int | None = None,
     ) -> list[RetrievalResult]:
-        """Run retrieval using the requested strategy and validated top_k."""
+        """Run retrieval using the requested strategy with optional Cross-Encoder reranking."""
         if strategy not in self._retrievers:
             available = ", ".join(self.supported_strategies)
             raise InvalidStrategyError(
                 f"Unsupported retrieval strategy '{strategy}'. Available: {available}."
             )
 
-        resolved_top_k = get_settings().default_top_k if top_k is None else top_k
-        if resolved_top_k <= 0:
-            raise ValueError(f"top_k must be > 0, got {resolved_top_k}.")
+        settings = get_settings()
+        use_rerank = settings.reranking_enabled if rerank is None else rerank
 
-        return self._retrievers[strategy].retrieve(query=query, top_k=resolved_top_k)
+        if not use_rerank:
+            resolved_top_k = settings.default_top_k if top_k is None else top_k
+            if resolved_top_k <= 0:
+                raise ValueError(f"top_k must be > 0, got {resolved_top_k}.")
+            return self._retrievers[strategy].retrieve(query=query, top_k=resolved_top_k)
+
+        if self._reranking_service is None:
+            raise RerankingError(
+                "Reranking was requested, but no RerankingService is configured."
+            )
+
+        final_top_k = settings.final_top_k if top_k is None else top_k
+        if final_top_k <= 0:
+            raise ValueError(f"top_k must be > 0, got {final_top_k}.")
+
+        if initial_top_k is not None:
+            if initial_top_k <= 0:
+                raise ValueError(f"initial_top_k must be > 0, got {initial_top_k}.")
+            if initial_top_k < final_top_k:
+                raise ValueError(
+                    f"initial_top_k ({initial_top_k}) must be >= top_k ({final_top_k})."
+                )
+            candidate_top_k = initial_top_k
+        else:
+            candidate_top_k = max(settings.initial_retrieval_top_k, final_top_k)
+
+        candidates = self._retrievers[strategy].retrieve(query=query, top_k=candidate_top_k)
+        return self._reranking_service.rerank(
+            query=query,
+            candidate_chunks=candidates,
+            top_k=final_top_k,
+        )
 
     def vector_search(self, query: str, top_k: int | None = None) -> list[RetrievalResult]:
         """Convenience method for dense vector retrieval."""

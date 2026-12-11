@@ -10,6 +10,7 @@ from backend.app.config import Settings, get_settings
 from backend.app.schemas.generation import GenerationRequest, GenerationResponse
 from backend.app.services.embedding_service import EmbeddingError
 from backend.app.services.generation_service import GenerationService
+from backend.app.services.reranking_service import RerankingError
 from backend.app.services.retrieval_service import InvalidStrategyError
 from backend.app.services.vector_store import VectorStoreError
 
@@ -31,6 +32,8 @@ def generate_answer(
             query=payload.query,
             top_k=top_k,
             strategy=payload.strategy,
+            rerank=payload.rerank,
+            initial_top_k=payload.initial_top_k,
             use_extractive_fallback=payload.use_extractive_fallback,
         )
     except (InvalidStrategyError, ValueError) as exc:
@@ -38,7 +41,7 @@ def generate_answer(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    except (EmbeddingError, VectorStoreError) as exc:
+    except (EmbeddingError, VectorStoreError, RerankingError) as exc:
         logger.exception("Retrieval failed during answer generation for query %r", payload.query)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

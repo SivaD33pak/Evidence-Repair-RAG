@@ -13,6 +13,8 @@ from backend.app.schemas.generation import (
     SourceCitation,
 )
 from backend.app.schemas.retrieval import (
+    RerankRequest,
+    RerankResponse,
     RetrievalResult,
     VectorSearchRequest,
     VectorSearchResponse,
@@ -26,6 +28,8 @@ __all__ = [
     "DocumentSummary",
     "GenerationRequest",
     "GenerationResponse",
+    "RerankRequest",
+    "RerankResponse",
     "RetrievalResult",
     "SourceCitation",
     "VectorSearchRequest",

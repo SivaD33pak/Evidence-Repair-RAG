@@ -22,6 +22,8 @@ class GenerationRequest(BaseModel):
     query: str
     top_k: int | None = Field(default=None, gt=0)
     strategy: str = "vector"
+    rerank: bool | None = None
+    initial_top_k: int | None = Field(default=None, gt=0)
     use_extractive_fallback: bool = True
 
     @field_validator("query")
@@ -43,5 +45,7 @@ class GenerationResponse(BaseModel):
     retrieval_results: list[RetrievalResult]
     generation_model: str
     fallback_used: bool
+    reranked: bool = False
+    reranker_model: str | None = None
     error_message: str | None = None
     notice: str | None = None

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from backend.app.api.dependencies import (
     get_embedding_service,
     get_generation_service,
+    get_reranking_service,
     get_retrieval_service,
     get_vector_store,
 )
@@ -22,6 +23,7 @@ from backend.app.database import Base, get_db
 from backend.app.main import app
 from backend.app.services.embedding_service import EmbeddingService
 from backend.app.services.generation_service import GenerationService
+from backend.app.services.reranking_service import RerankingService
 from backend.app.services.vector_store import VectorStore
 
 
@@ -44,6 +46,22 @@ class _KeywordEmbeddingModel:
                 ]
             )
         return vectors
+
+
+class _KeywordRerankerModel:
+    """Deterministic CrossEncoder stand-in for fast API reranking tests."""
+
+    def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        scores: list[float] = []
+        for _query, passage in pairs:
+            lowered = passage.lower()
+            if "library" in lowered:
+                scores.append(4.5)
+            elif "cgpa" in lowered or "placement" in lowered:
+                scores.append(2.5)
+            else:
+                scores.append(0.1)
+        return scores
 
 
 def _make_pdf_bytes(pages: list[str]) -> bytes:
@@ -91,6 +109,13 @@ def api_client(tmp_path: Path) -> Generator[TestClient, None, None]:
         collection_name=test_settings.chroma_collection_name,
     )
 
+    fake_reranker = RerankingService(
+        model_name="api-test-reranker",
+        model=_KeywordRerankerModel(),
+        default_top_k=test_settings.final_top_k,
+        max_candidates=test_settings.rerank_candidates,
+    )
+
     def _override_get_db() -> Generator[Session, None, None]:
         db = TestingSessionLocal()
         try:
@@ -102,6 +127,7 @@ def api_client(tmp_path: Path) -> Generator[TestClient, None, None]:
     app.dependency_overrides[get_settings] = lambda: test_settings
     app.dependency_overrides[get_embedding_service] = lambda: fake_embedder
     app.dependency_overrides[get_vector_store] = lambda: test_vector_store
+    app.dependency_overrides[get_reranking_service] = lambda: fake_reranker
 
     try:
         with TestClient(app) as client:
@@ -305,6 +331,7 @@ def test_generation_endpoint_returns_grounded_answer_and_citations(
         retrieval_svc = get_retrieval_service(
             embedding_service=app.dependency_overrides[get_embedding_service](),
             vector_store=app.dependency_overrides[get_vector_store](),
+            reranking_service=app.dependency_overrides[get_reranking_service](),
         )
         return GenerationService(
             retrieval_service=retrieval_svc,
@@ -365,6 +392,7 @@ def test_generation_endpoint_handles_ollama_connection_failure_fallback(
         retrieval_svc = get_retrieval_service(
             embedding_service=app.dependency_overrides[get_embedding_service](),
             vector_store=app.dependency_overrides[get_vector_store](),
+            reranking_service=app.dependency_overrides[get_reranking_service](),
         )
         return GenerationService(
             retrieval_service=retrieval_svc,
@@ -439,3 +467,151 @@ def test_generation_endpoint_empty_index_and_input_validation(
         json={"query": "Valid question?", "top_k": 3, "strategy": "bm25"},
     )
     assert bad_strategy_resp.status_code == 400
+
+
+def test_rerank_endpoint_reorders_preserves_metadata_and_toggles(
+    api_client: TestClient,
+) -> None:
+    """POST /retrieval/rerank must support auto-retrieval, toggle off, and explicit candidates."""
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "Placement eligibility requires a minimum 7.0 CGPA.",
+            "Library borrowing rules allow five books per student.",
+        ]
+    )
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("campus_guide.pdf", pdf_bytes, "application/pdf")},
+        ).status_code
+        == 201
+    )
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("extra.txt", b"General hostel notice.", "text/plain")},
+        ).status_code
+        == 201
+    )
+
+    rerank_resp = api_client.post(
+        "/retrieval/rerank",
+        json={"query": "What is the placement CGPA?", "initial_top_k": 3, "top_k": 2},
+    )
+    assert rerank_resp.status_code == 200
+    body = rerank_resp.json()
+    assert body["reranked"] is True
+    assert body["reranker_model"] == "api-test-reranker"
+    assert body["initial_top_k"] == 3
+    assert body["top_k"] == 2
+    assert len(body["results"]) == 2
+    # _KeywordRerankerModel scores 'library' (4.5) above 'placement/cgpa' (2.5), flipping order.
+    assert "Library borrowing rules" in body["results"][0]["text"]
+    assert body["results"][0]["rank"] == 1
+    assert body["results"][0]["original_rank"] >= 1
+    assert body["results"][0]["original_score"] is not None
+    assert body["results"][0]["reranker_score"] == 4.5
+    assert body["results"][0]["score_type"] == "cross_encoder_logit"
+    assert body["results"][0]["reranked"] is True
+    assert body["results"][0]["page_number"] == 2
+
+    disabled_resp = api_client.post(
+        "/retrieval/rerank",
+        json={"query": "What is the placement CGPA?", "top_k": 3, "rerank": False},
+    )
+    assert disabled_resp.status_code == 200
+    disabled_body = disabled_resp.json()
+    assert disabled_body["reranked"] is False
+    assert disabled_body["reranker_model"] is None
+    assert all(r["reranked"] is False for r in disabled_body["results"])
+    assert all(r["reranker_score"] is None for r in disabled_body["results"])
+
+    explicit_resp = api_client.post(
+        "/retrieval/rerank",
+        json={
+            "query": "library",
+            "top_k": 2,
+            "candidates": disabled_body["results"],
+        },
+    )
+    assert explicit_resp.status_code == 200
+    explicit_body = explicit_resp.json()
+    assert explicit_body["reranked"] is True
+    assert "Library borrowing rules" in explicit_body["results"][0]["text"]
+
+
+def test_rerank_endpoint_validation_empty_index_and_generation_rerank(
+    api_client: TestClient,
+) -> None:
+    """Empty index returns []; invalid params return 422/400; generation uses reranked context."""
+    empty_resp = api_client.post(
+        "/retrieval/rerank",
+        json={"query": "placement", "initial_top_k": 5, "top_k": 2},
+    )
+    assert empty_resp.status_code == 200
+    assert empty_resp.json()["results"] == []
+
+    assert (
+        api_client.post("/retrieval/rerank", json={"query": "   "}).status_code == 422
+    )
+    assert (
+        api_client.post("/retrieval/rerank", json={"query": "ok", "top_k": 0}).status_code == 422
+    )
+    assert (
+        api_client.post(
+            "/retrieval/rerank",
+            json={"query": "ok", "initial_top_k": 2, "top_k": 5},
+        ).status_code
+        == 400
+    )
+
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "Placement eligibility requires a minimum 7.0 CGPA.",
+            "Library borrowing limit is five books.",
+        ]
+    )
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("policy.pdf", pdf_bytes, "application/pdf")},
+        ).status_code
+        == 201
+    )
+
+    def _mock_ollama(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"model": "llama3.2", "message": {"role": "assistant", "content": "Five books."}},
+        )
+
+    def _override_gen() -> GenerationService:
+        retrieval_svc = get_retrieval_service(
+            embedding_service=app.dependency_overrides[get_embedding_service](),
+            vector_store=app.dependency_overrides[get_vector_store](),
+            reranking_service=app.dependency_overrides[get_reranking_service](),
+        )
+        return GenerationService(
+            retrieval_service=retrieval_svc,
+            http_client=httpx.Client(transport=httpx.MockTransport(_mock_ollama)),
+        )
+
+    app.dependency_overrides[get_generation_service] = _override_gen
+
+    gen_resp = api_client.post(
+        "/generation/answer",
+        json={
+            "query": "What is the placement CGPA?",
+            "top_k": 1,
+            "initial_top_k": 2,
+            "rerank": True,
+        },
+    )
+    assert gen_resp.status_code == 200
+    gen_body = gen_resp.json()
+    assert gen_body["reranked"] is True
+    assert gen_body["reranker_model"] == "api-test-reranker"
+    assert len(gen_body["retrieval_results"]) == 1
+    assert "Library borrowing limit" in gen_body["retrieval_results"][0]["text"]
+    assert gen_body["retrieval_results"][0]["reranked"] is True
+    assert gen_body["sources"][0]["chunk_id"] == gen_body["retrieval_results"][0]["chunk_id"]

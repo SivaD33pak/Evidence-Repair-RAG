@@ -12,6 +12,7 @@ from backend.app.services.generation_service import (
     build_source_citations,
     format_citation_text,
 )
+from backend.app.services.reranking_service import RerankingService
 from backend.app.services.retrieval_service import (
     BaseRetriever,
     InvalidStrategyError,
@@ -260,3 +261,59 @@ def test_generate_answer_rejects_blank_query_and_invalid_strategy() -> None:
 
     with pytest.raises(InvalidStrategyError, match="Unsupported retrieval strategy"):
         service.generate_answer("What is the placement rule?", strategy="bm25")
+
+
+def test_generate_answer_uses_reranked_context_when_enabled() -> None:
+    """When rerank=True, RAG prompt and citations must follow the reranked order."""
+    captured_user_prompt: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        captured_user_prompt.append(payload["messages"][1]["content"])
+        return httpx.Response(
+            200,
+            json={
+                "model": "llama3.2",
+                "message": {
+                    "role": "assistant",
+                    "content": "Pre-placement talks are 1 week prior.",
+                },
+            },
+        )
+
+    reranker = RerankingService(
+        model_name="test-reranker",
+        model=type(
+            "_FlipScore",
+            (),
+            {"predict": lambda _self, pairs: [0.2 if "CGPA" in p[1] else 3.9 for p in pairs]},
+        )(),
+    )
+    retrieval_service = RetrievalService(
+        retrievers={"vector": _StubRetriever(_sample_results())},
+        reranking_service=reranker,
+    )
+    service = GenerationService(
+        retrieval_service=retrieval_service,
+        ollama_base_url="http://localhost:11434",
+        ollama_model="llama3.2",
+        timeout_seconds=15.0,
+        http_client=httpx.Client(transport=httpx.MockTransport(_handler)),
+    )
+
+    response = service.generate_answer(
+        "When are pre-placement talks announced?",
+        top_k=1,
+        rerank=True,
+        initial_top_k=2,
+    )
+
+    assert response.reranked is True
+    assert response.reranker_model == "test-reranker"
+    assert len(response.retrieval_results) == 1
+    assert response.retrieval_results[0].chunk_id == "doc_txt_chunk_0001"
+    assert response.retrieval_results[0].original_rank == 2
+    assert response.retrieval_results[0].reranker_score == 3.9
+    assert response.sources[0].chunk_id == "doc_txt_chunk_0001"
+    assert "doc_txt_chunk_0001" in captured_user_prompt[0]
+    assert "doc_pdf_chunk_0000" not in captured_user_prompt[0]

@@ -51,6 +51,10 @@ class Settings(BaseSettings):
 
     # Retrieval and reranking
     default_top_k: int = 5
+    initial_retrieval_top_k: int = 20
+    rerank_candidates: int = 20
+    final_top_k: int = 5
+    reranking_enabled: bool = False
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
     # Local LLM generation via Ollama (no paid API required)
@@ -74,6 +78,12 @@ class Settings(BaseSettings):
             raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE.")
         if self.default_top_k <= 0:
             raise ValueError("DEFAULT_TOP_K must be greater than 0.")
+        if self.initial_retrieval_top_k <= 0:
+            raise ValueError("INITIAL_RETRIEVAL_TOP_K must be greater than 0.")
+        if self.rerank_candidates <= 0:
+            raise ValueError("RERANK_CANDIDATES must be greater than 0.")
+        if self.final_top_k <= 0:
+            raise ValueError("FINAL_TOP_K must be greater than 0.")
         if self.ollama_timeout_seconds <= 0:
             raise ValueError("OLLAMA_TIMEOUT_SECONDS must be greater than 0.")
         return self
