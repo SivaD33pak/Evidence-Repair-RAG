@@ -1,0 +1,441 @@
+"""API and configuration tests covering Phase 0, Phase 1, and Phase 2."""
+
+from collections.abc import Generator
+from pathlib import Path
+
+import fitz
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.app.api.dependencies import (
+    get_embedding_service,
+    get_generation_service,
+    get_retrieval_service,
+    get_vector_store,
+)
+from backend.app.config import PROJECT_ROOT, Settings, get_settings
+from backend.app.database import Base, get_db
+from backend.app.main import app
+from backend.app.services.embedding_service import EmbeddingService
+from backend.app.services.generation_service import GenerationService
+from backend.app.services.vector_store import VectorStore
+
+
+class _KeywordEmbeddingModel:
+    """Deterministic lightweight embedding model for fast API tests."""
+
+    def get_sentence_embedding_dimension(self) -> int:
+        return 4
+
+    def encode(self, texts: list[str], normalize_embeddings: bool = True) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for text in texts:
+            lowered = text.lower()
+            vectors.append(
+                [
+                    1.0 if "placement" in lowered or "cgpa" in lowered else 0.05,
+                    1.0 if "attendance" in lowered else 0.05,
+                    1.0 if "library" in lowered else 0.05,
+                    0.1,
+                ]
+            )
+        return vectors
+
+
+def _make_pdf_bytes(pages: list[str]) -> bytes:
+    """Generate an in-memory PDF document with one text block per page."""
+    pdf = fitz.open()
+    for page_text in pages:
+        page = pdf.new_page()
+        page.insert_text((72, 72), page_text)
+    data = pdf.tobytes()
+    pdf.close()
+    return data
+
+
+@pytest.fixture()
+def api_client(tmp_path: Path) -> Generator[TestClient, None, None]:
+    """Create an isolated TestClient with temp SQLite, uploads, and ChromaDB."""
+    upload_dir = tmp_path / "uploads"
+    chroma_dir = tmp_path / "chroma"
+    db_path = tmp_path / "test.db"
+
+    test_settings = Settings(
+        database_url=f"sqlite:///{db_path}",
+        upload_directory=str(upload_dir),
+        vector_database_path=str(chroma_dir),
+        chroma_collection_name="test_api_collection",
+        chunk_size=120,
+        chunk_overlap=20,
+        default_top_k=3,
+    )
+    test_settings.ensure_directories()
+
+    test_engine = create_engine(
+        test_settings.database_url,
+        connect_args={"check_same_thread": False},
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+    Base.metadata.create_all(bind=test_engine)
+
+    fake_embedder = EmbeddingService(
+        model_name="api-test-embedder",
+        model=_KeywordEmbeddingModel(),
+    )
+    test_vector_store = VectorStore(
+        persist_directory=chroma_dir,
+        collection_name=test_settings.chroma_collection_name,
+    )
+
+    def _override_get_db() -> Generator[Session, None, None]:
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_embedding_service] = lambda: fake_embedder
+    app.dependency_overrides[get_vector_store] = lambda: test_vector_store
+
+    try:
+        with TestClient(app) as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+        test_engine.dispose()
+
+
+def test_health_endpoint_returns_healthy(api_client: TestClient) -> None:
+    """GET /health should return 200 OK and {"status": "healthy"}."""
+    response = api_client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "healthy"}
+
+
+def test_default_settings_contain_required_keys() -> None:
+    """Verify all required configuration attributes exist with valid defaults."""
+    current = get_settings()
+    assert current.embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
+    assert current.chunk_size > 0
+    assert 0 <= current.chunk_overlap < current.chunk_size
+    assert current.default_top_k > 0
+    assert current.vector_database_path
+    assert current.upload_directory
+    assert current.ollama_base_url
+    assert current.ollama_model
+    assert current.reranker_model
+
+
+@pytest.mark.parametrize(
+    ("chunk_size", "chunk_overlap", "top_k"),
+    [
+        (0, 0, 5),
+        (-10, 0, 5),
+        (100, -1, 5),
+        (100, 100, 5),
+        (100, 150, 5),
+        (100, 10, 0),
+    ],
+)
+def test_invalid_configuration_raises_validation_error(
+    chunk_size: int, chunk_overlap: int, top_k: int
+) -> None:
+    """Invalid chunk or top-K configuration values must fail loudly."""
+    with pytest.raises(ValidationError):
+        Settings(chunk_size=chunk_size, chunk_overlap=chunk_overlap, default_top_k=top_k)
+
+
+def test_upload_list_chunks_vector_search_and_delete_txt(api_client: TestClient) -> None:
+    """Full Phase 1-2 TXT flow: upload, list, inspect chunks, retrieve, and delete."""
+    upload_res = api_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "policy.txt",
+                b"Placement eligibility requires a minimum 7.0 CGPA and zero active backlogs.",
+                "text/plain",
+            )
+        },
+    )
+    assert upload_res.status_code == 201
+    doc = upload_res.json()
+    doc_id = doc["document_id"]
+    assert doc["document_name"] == "policy.txt"
+    assert doc["file_type"] == "txt"
+    assert doc["chunk_count"] >= 1
+
+    list_res = api_client.get("/documents")
+    assert list_res.status_code == 200
+    assert list_res.json()["total"] == 1
+
+    get_res = api_client.get(f"/documents/{doc_id}")
+    assert get_res.status_code == 200
+    assert get_res.json()["document_id"] == doc_id
+
+    chunks_res = api_client.get(f"/documents/{doc_id}/chunks")
+    assert chunks_res.status_code == 200
+    chunks_payload = chunks_res.json()
+    assert chunks_payload["chunk_count"] == doc["chunk_count"]
+    assert chunks_payload["chunks"][0]["page_number"] is None
+
+    search_res = api_client.post(
+        "/retrieval/vector",
+        json={"query": "What is the placement eligibility CGPA?", "top_k": 3},
+    )
+    assert search_res.status_code == 200
+    search_payload = search_res.json()
+    assert search_payload["strategy"] == "vector"
+    assert len(search_payload["results"]) == 1
+    assert search_payload["results"][0]["document_id"] == doc_id
+    assert search_payload["results"][0]["score_type"] == "cosine_similarity"
+
+    del_res = api_client.delete(f"/documents/{doc_id}")
+    assert del_res.status_code == 200
+    assert del_res.json()["deleted"] is True
+
+    after_delete_search = api_client.post(
+        "/retrieval/vector",
+        json={"query": "placement eligibility", "top_k": 3},
+    )
+    assert after_delete_search.status_code == 200
+    assert after_delete_search.json()["results"] == []
+
+
+def test_upload_pdf_preserves_page_numbers(api_client: TestClient) -> None:
+    """Uploaded PDF should preserve 1-based page numbers on extracted chunks."""
+    pdf_bytes = _make_pdf_bytes(["Page one placement details.", "Page two library rules."])
+    upload_res = api_client.post(
+        "/documents/upload",
+        files={"file": ("handbook.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert upload_res.status_code == 201
+    doc = upload_res.json()
+    assert doc["file_type"] == "pdf"
+    assert doc["page_count"] == 2
+
+    chunks_res = api_client.get(f"/documents/{doc['document_id']}/chunks")
+    assert chunks_res.status_code == 200
+    pages = [c["page_number"] for c in chunks_res.json()["chunks"]]
+    assert pages == [1, 2]
+
+
+def test_rejects_unsupported_and_empty_uploads(api_client: TestClient) -> None:
+    """Unsupported extensions and empty files must return clear 400 errors."""
+    bad_ext = api_client.post(
+        "/documents/upload",
+        files={"file": ("script.py", b"print('hi')", "text/x-python")},
+    )
+    assert bad_ext.status_code == 400
+
+    empty_file = api_client.post(
+        "/documents/upload",
+        files={"file": ("empty.txt", b"", "text/plain")},
+    )
+    assert empty_file.status_code == 400
+
+
+def test_relative_cache_paths_anchor_to_project_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Relative model cache paths must resolve under PROJECT_ROOT regardless of CWD."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
+    monkeypatch.delenv("TORCH_HOME", raising=False)
+
+    scoped = Settings(
+        hf_home="./data/cache/huggingface",
+        sentence_transformers_home="./data/cache/huggingface/hub",
+        torch_home="./data/cache/torch",
+    )
+    scoped.apply_cache_environment()
+
+    import os
+
+    expected_hf = str((PROJECT_ROOT / "data/cache/huggingface").resolve())
+    expected_st = str((PROJECT_ROOT / "data/cache/huggingface/hub").resolve())
+    expected_torch = str((PROJECT_ROOT / "data/cache/torch").resolve())
+    assert os.environ["HF_HOME"] == expected_hf
+    assert os.environ["SENTENCE_TRANSFORMERS_HOME"] == expected_st
+    assert os.environ["TORCH_HOME"] == expected_torch
+
+
+def test_generation_endpoint_returns_grounded_answer_and_citations(
+    api_client: TestClient,
+) -> None:
+    """POST /generation/answer should retrieve chunks, call Ollama, and format citations."""
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "Placement eligibility requires a minimum 7.0 CGPA and zero backlogs.",
+            "Library borrowing limit is five books.",
+        ]
+    )
+    upload_pdf = api_client.post(
+        "/documents/upload",
+        files={"file": ("placement_policy.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert upload_pdf.status_code == 201
+
+    upload_txt = api_client.post(
+        "/documents/upload",
+        files={"file": ("notes.txt", b"Campus library hours are 8 AM to 8 PM.", "text/plain")},
+    )
+    assert upload_txt.status_code == 201
+
+    def _mock_ollama_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://localhost:11434/api/chat"
+        return httpx.Response(
+            200,
+            json={
+                "model": "llama3.2",
+                "message": {
+                    "role": "assistant",
+                    "content": "Minimum 7.0 CGPA and zero backlogs are required.",
+                },
+            },
+        )
+
+    def _override_gen_service() -> GenerationService:
+        retrieval_svc = get_retrieval_service(
+            embedding_service=app.dependency_overrides[get_embedding_service](),
+            vector_store=app.dependency_overrides[get_vector_store](),
+        )
+        return GenerationService(
+            retrieval_service=retrieval_svc,
+            ollama_base_url="http://localhost:11434",
+            ollama_model="llama3.2",
+            timeout_seconds=10.0,
+            http_client=httpx.Client(transport=httpx.MockTransport(_mock_ollama_handler)),
+        )
+
+    app.dependency_overrides[get_generation_service] = _override_gen_service
+
+    resp = api_client.post(
+        "/generation/answer",
+        json={"query": "What is the placement eligibility CGPA?", "top_k": 3},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["answer"] == "Minimum 7.0 CGPA and zero backlogs are required."
+    assert body["generation_model"] == "llama3.2"
+    assert body["fallback_used"] is False
+    assert body["error_message"] is None
+    assert len(body["retrieval_results"]) == 3
+    assert len(body["sources"]) == 3
+
+    first_source = body["sources"][0]
+    assert first_source["document_name"] == "placement_policy.pdf"
+    assert first_source["page_number"] == 1
+    assert first_source["citation_text"].startswith(
+        f"Source: placement_policy.pdf, page 1, chunk {first_source['chunk_id']}"
+    )
+
+    txt_sources = [s for s in body["sources"] if s["document_name"] == "notes.txt"]
+    assert len(txt_sources) == 1
+    assert txt_sources[0]["page_number"] is None
+    assert "page N/A" in txt_sources[0]["citation_text"]
+
+
+def test_generation_endpoint_handles_ollama_connection_failure_fallback(
+    api_client: TestClient,
+) -> None:
+    """Ollama connection errors must trigger transparent extractive fallback and preserve chunks."""
+    upload_res = api_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "policy.txt",
+                b"Placement eligibility requires clearing all core courses.",
+                "text/plain",
+            )
+        },
+    )
+    assert upload_res.status_code == 201
+
+    def _failing_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    def _override_failing_gen() -> GenerationService:
+        retrieval_svc = get_retrieval_service(
+            embedding_service=app.dependency_overrides[get_embedding_service](),
+            vector_store=app.dependency_overrides[get_vector_store](),
+        )
+        return GenerationService(
+            retrieval_service=retrieval_svc,
+            ollama_base_url="http://localhost:11434",
+            ollama_model="llama3.2",
+            timeout_seconds=5.0,
+            http_client=httpx.Client(transport=httpx.MockTransport(_failing_handler)),
+        )
+
+    app.dependency_overrides[get_generation_service] = _override_failing_gen
+
+    fallback_resp = api_client.post(
+        "/generation/answer",
+        json={"query": "What is the placement eligibility?", "top_k": 2},
+    )
+    assert fallback_resp.status_code == 200
+    fallback_body = fallback_resp.json()
+    assert fallback_body["fallback_used"] is True
+    assert fallback_body["generation_model"] == "extractive_fallback"
+    assert "Could not connect to Ollama" in fallback_body["error_message"]
+    assert fallback_body["notice"]
+    assert "[Extractive Fallback - Ollama Unavailable]" in fallback_body["answer"]
+    assert len(fallback_body["retrieval_results"]) == 1
+    assert len(fallback_body["sources"]) == 1
+
+    no_fallback_resp = api_client.post(
+        "/generation/answer",
+        json={
+            "query": "What is the placement eligibility?",
+            "top_k": 2,
+            "use_extractive_fallback": False,
+        },
+    )
+    assert no_fallback_resp.status_code == 200
+    no_fallback_body = no_fallback_resp.json()
+    assert no_fallback_body["fallback_used"] is False
+    assert no_fallback_body["generation_model"] == "unavailable"
+    assert no_fallback_body["answer"] == ""
+    assert "Could not connect to Ollama" in no_fallback_body["error_message"]
+    assert len(no_fallback_body["retrieval_results"]) == 1
+
+
+def test_generation_endpoint_empty_index_and_input_validation(
+    api_client: TestClient,
+) -> None:
+    """Empty index should return clean unavailable status; bad inputs must return 400/422."""
+    empty_resp = api_client.post(
+        "/generation/answer",
+        json={"query": "What is the placement policy?", "top_k": 3},
+    )
+    assert empty_resp.status_code == 200
+    empty_body = empty_resp.json()
+    assert empty_body["generation_model"] == "unavailable"
+    assert empty_body["fallback_used"] is False
+    assert empty_body["sources"] == []
+    assert empty_body["retrieval_results"] == []
+
+    blank_query_resp = api_client.post(
+        "/generation/answer",
+        json={"query": "   ", "top_k": 3},
+    )
+    assert blank_query_resp.status_code == 422
+
+    bad_top_k_resp = api_client.post(
+        "/generation/answer",
+        json={"query": "Valid question?", "top_k": 0},
+    )
+    assert bad_top_k_resp.status_code == 422
+
+    bad_strategy_resp = api_client.post(
+        "/generation/answer",
+        json={"query": "Valid question?", "top_k": 3, "strategy": "bm25"},
+    )
+    assert bad_strategy_resp.status_code == 400

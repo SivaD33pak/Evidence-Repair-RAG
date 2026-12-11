@@ -1,0 +1,61 @@
+# Python & virtual environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Environment & secrets files (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local application, model caches, SQLite & vector data (preserve .gitkeep placeholders)
+data/uploads/*
+!data/uploads/.gitkeep
+data/chroma/*
+!data/chroma/.gitkeep
+data/datasets/*
+!data/datasets/.gitkeep
+data/experiments/*
+!data/experiments/.gitkeep
+data/cache/
+data/*.db
+data/*.db-*
+data/*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Logs & local overrides
+*.log
+logs/
+docker-compose.override.yml
+
+# IDE / OS artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local implementation phase specs (kept locally, not pushed)
+docs/phases/

@@ -1,0 +1,22 @@
+# Phase 0-2 backend dependencies
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.9.0,<3.0.0
+pydantic-settings>=2.6.0,<3.0.0
+sqlalchemy>=2.0.35,<3.0.0
+python-dotenv>=1.0.1,<2.0.0
+python-multipart>=0.0.9,<1.0.0
+
+# Phase 1: Document extraction
+pymupdf>=1.24.0
+
+# Phase 2: Embeddings & vector store
+sentence-transformers>=3.0.0
+chromadb>=0.5.0
+
+# Phase 3: Ollama generation HTTP client
+httpx>=0.27.0,<1.0.0
+
+# Testing & code quality
+pytest>=8.3.0,<9.0.0
+ruff>=0.7.0,<1.0.0

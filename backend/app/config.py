@@ -1,0 +1,114 @@
+"""Centralized configuration for Evidence-Repair RAG.
+
+All runtime settings are loaded from environment variables or a local `.env`
+file so no values are hardcoded across application modules.
+"""
+
+import os
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _resolve_project_path(raw_path: str) -> Path:
+    """Resolve a path relative to the repository root if not already absolute."""
+    candidate = Path(raw_path.strip())
+    if candidate.is_absolute():
+        return candidate
+    return (PROJECT_ROOT / candidate).resolve()
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables and `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=PROJECT_ROOT / ".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # Application metadata
+    app_name: str = "Evidence-Repair RAG"
+    log_level: str = "INFO"
+
+    # Database
+    database_url: str = "sqlite:///./data/app.db"
+
+    # Document ingestion and chunking
+    upload_directory: str = "./data/uploads"
+    chunk_size: int = 500
+    chunk_overlap: int = 50
+
+    # Embeddings and vector storage
+    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    vector_database_path: str = "./data/chroma"
+    chroma_collection_name: str = "evidence_repair_chunks"
+
+    # Retrieval and reranking
+    default_top_k: int = 5
+    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+    # Local LLM generation via Ollama (no paid API required)
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "llama3.2"
+    ollama_timeout_seconds: float = 120.0
+
+    # Optional project-local model cache paths (keeps downloads off C: drive)
+    hf_home: str | None = None
+    sentence_transformers_home: str | None = None
+    torch_home: str | None = None
+
+    @model_validator(mode="after")
+    def validate_rag_parameters(self) -> "Settings":
+        """Validate core numeric configuration values at startup."""
+        if self.chunk_size <= 0:
+            raise ValueError("CHUNK_SIZE must be greater than 0.")
+        if self.chunk_overlap < 0:
+            raise ValueError("CHUNK_OVERLAP must be non-negative.")
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE.")
+        if self.default_top_k <= 0:
+            raise ValueError("DEFAULT_TOP_K must be greater than 0.")
+        if self.ollama_timeout_seconds <= 0:
+            raise ValueError("OLLAMA_TIMEOUT_SECONDS must be greater than 0.")
+        return self
+
+    def apply_cache_environment(self) -> None:
+        """Apply configured model cache directories for this process if set."""
+        cache_vars = {
+            "HF_HOME": self.hf_home,
+            "SENTENCE_TRANSFORMERS_HOME": self.sentence_transformers_home,
+            "TORCH_HOME": self.torch_home,
+        }
+        for env_key, path_value in cache_vars.items():
+            if path_value and path_value.strip():
+                resolved = _resolve_project_path(path_value)
+                resolved.mkdir(parents=True, exist_ok=True)
+                os.environ.setdefault(env_key, str(resolved))
+
+    def ensure_directories(self) -> None:
+        """Create required local storage directories if they do not exist."""
+        Path(self.upload_directory).mkdir(parents=True, exist_ok=True)
+        Path(self.vector_database_path).mkdir(parents=True, exist_ok=True)
+        self.apply_cache_environment()
+
+        if self.database_url.startswith("sqlite:///"):
+            db_path = self.database_url.removeprefix("sqlite:///")
+            if db_path and db_path != ":memory:":
+                Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return a cached Settings instance and apply cache paths."""
+    loaded = Settings()
+    loaded.apply_cache_environment()
+    return loaded
+
+
+settings = get_settings()
