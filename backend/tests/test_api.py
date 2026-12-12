@@ -160,6 +160,8 @@ def test_default_settings_contain_required_keys() -> None:
     assert current.ollama_base_url
     assert current.ollama_model
     assert current.reranker_model
+    assert current.dense_weight == 0.5
+    assert current.bm25_weight == 0.5
 
 
 @pytest.mark.parametrize(
@@ -179,6 +181,22 @@ def test_invalid_configuration_raises_validation_error(
     """Invalid chunk or top-K configuration values must fail loudly."""
     with pytest.raises(ValidationError):
         Settings(chunk_size=chunk_size, chunk_overlap=chunk_overlap, default_top_k=top_k)
+
+
+@pytest.mark.parametrize(
+    ("dense_weight", "bm25_weight"),
+    [
+        (-0.1, 0.5),
+        (0.5, -0.1),
+        (0.0, 0.0),
+    ],
+)
+def test_invalid_hybrid_weight_settings_raise_validation_error(
+    dense_weight: float, bm25_weight: float
+) -> None:
+    """Invalid default hybrid weights must fail validation at startup."""
+    with pytest.raises(ValidationError):
+        Settings(dense_weight=dense_weight, bm25_weight=bm25_weight)
 
 
 def test_upload_list_chunks_vector_search_and_delete_txt(api_client: TestClient) -> None:
