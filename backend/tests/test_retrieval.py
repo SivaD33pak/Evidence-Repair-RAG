@@ -4,13 +4,19 @@ from pathlib import Path
 
 import pytest
 
+from backend.app.schemas.retrieval import RetrievalResult
+from backend.app.services.bm25_service import BM25Service, tokenize
 from backend.app.services.chunking_service import ChunkData
 from backend.app.services.embedding_service import EmbeddingService
+from backend.app.services.reranking_service import RerankingService
 from backend.app.services.retrieval_service import (
     BaseRetriever,
+    BM25Retriever,
+    HybridRetriever,
     InvalidStrategyError,
     RetrievalService,
     VectorRetriever,
+    min_max_normalize,
 )
 from backend.app.services.vector_store import VectorStore
 
@@ -183,3 +189,282 @@ def test_retrieval_service_dispatches_and_validates_strategy(tmp_path: Path) -> 
 
     with pytest.raises(InvalidStrategyError, match="Unsupported retrieval strategy"):
         service.search("placement", strategy="bm25", top_k=3)
+
+
+class _StaticRetriever(BaseRetriever):
+    """Stub retriever returning pre-built results for deterministic fusion tests."""
+
+    def __init__(self, name: str, results: list[RetrievalResult]) -> None:
+        self._name = name
+        self._results = results
+
+    @property
+    def strategy_name(self) -> str:
+        return self._name
+
+    def retrieve(self, query: str, top_k: int) -> list[RetrievalResult]:
+        return self._results[:top_k]
+
+
+class _ConstantRerankerModel:
+    """Deterministic CrossEncoder stub scoring chunks by keyword map."""
+
+    def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        return [
+            5.0 if "library" in passage.lower() else 1.0
+            for _query, passage in pairs
+        ]
+
+
+def test_bm25_tokenize_handles_case_punctuation_and_numbers() -> None:
+    """Tokenization must lowercase, strip punctuation, and keep alphanumeric tokens."""
+    assert tokenize("What is the 7.0 CGPA requirement? (BM25)") == [
+        "what",
+        "is",
+        "the",
+        "7",
+        "0",
+        "cgpa",
+        "requirement",
+        "bm25",
+    ]
+    assert tokenize("   --- !!! \n\t ") == []
+
+
+def test_bm25_service_handles_empty_corpus_no_matches_and_single_chunk() -> None:
+    """BM25Service must safely handle empty corpora, non-matching queries, and 1-chunk corpora."""
+    bm25 = BM25Service()
+    assert bm25.chunk_count == 0
+    assert bm25.search_bm25("placement", top_k=5) == []
+
+    chunk = ChunkData(
+        chunk_id="single_chunk_0",
+        document_id="doc_single",
+        document_name="single.txt",
+        chunk_index=0,
+        page_number=None,
+        text="Placement eligibility requires 7.0 CGPA.",
+    )
+    bm25.build_bm25_index([chunk])
+    assert bm25.chunk_count == 1
+
+    # Non-matching query and punctuation-only query must return [] safely.
+    assert bm25.search_bm25("quantum astrophysics", top_k=5) == []
+    assert bm25.search_bm25("???", top_k=5) == []
+
+    # Single matching chunk must still be returned.
+    hits = bm25.search_bm25("CGPA", top_k=5)
+    assert len(hits) == 1
+    assert hits[0].chunk_id == "single_chunk_0"
+    assert hits[0].score_type == "bm25"
+    assert hits[0].page_number is None
+
+
+def test_bm25_service_ranks_exact_keywords_and_rebuilds_cleanly() -> None:
+    """BM25Service should rank exact keyword matches highest and reflect rebuilds."""
+    chunks = [
+        ChunkData(
+            chunk_id="c1",
+            document_id="doc_1",
+            document_name="policy.pdf",
+            chunk_index=0,
+            page_number=1,
+            text="General campus orientation schedule for new students.",
+        ),
+        ChunkData(
+            chunk_id="c2",
+            document_id="doc_1",
+            document_name="policy.pdf",
+            chunk_index=1,
+            page_number=2,
+            text="Placement eligibility requires zero active backlogs and 7.5 CGPA.",
+        ),
+        ChunkData(
+            chunk_id="c3",
+            document_id="doc_2",
+            document_name="library.txt",
+            chunk_index=0,
+            page_number=None,
+            text="Library borrowing limit is five books for fourteen days.",
+        ),
+    ]
+    bm25 = BM25Service()
+    bm25.build_bm25_index(chunks)
+
+    hits = bm25.search_bm25("active backlogs CGPA", top_k=2)
+    assert len(hits) == 1
+    assert hits[0].chunk_id == "c2"
+    assert hits[0].document_name == "policy.pdf"
+    assert hits[0].page_number == 2
+    assert hits[0].rank == 1
+
+    # Rebuild without doc_1 removes its chunks from BM25 results.
+    bm25.build_bm25_index([chunks[2]])
+    assert bm25.chunk_count == 1
+    assert bm25.search_bm25("active backlogs CGPA", top_k=5) == []
+    lib_hits = bm25.search_bm25("five books", top_k=5)
+    assert [h.chunk_id for h in lib_hits] == ["c3"]
+    assert lib_hits[0].page_number is None
+
+
+def test_min_max_normalize_edge_cases() -> None:
+    """Min-max normalization must handle empty, distinct, and identical score sets."""
+    assert min_max_normalize({}) == {}
+
+    distinct = min_max_normalize({"a": 2.0, "b": 6.0, "c": 10.0})
+    assert distinct == {"a": 0.0, "b": 0.5, "c": 1.0}
+
+    identical_positive = min_max_normalize({"a": 3.5, "b": 3.5})
+    assert identical_positive == {"a": 1.0, "b": 1.0}
+
+    identical_zero = min_max_normalize({"a": 0.0, "b": 0.0})
+    assert identical_zero == {"a": 0.0, "b": 0.0}
+
+    identical_negative = min_max_normalize({"a": -0.5, "b": -0.5})
+    assert identical_negative == {"a": 0.0, "b": 0.0}
+
+
+def test_hybrid_retriever_merges_normalizes_deduplicates_and_validates_weights() -> None:
+    """HybridRetriever must normalize separately, deduplicate, and compute weighted scores."""
+    dense_results = [
+        RetrievalResult(
+            chunk_id="c1",
+            document_id="d1",
+            document_name="policy.pdf",
+            chunk_index=0,
+            page_number=1,
+            text="Placement policy overview.",
+            rank=1,
+            score=0.9,
+            score_type="cosine_similarity",
+        ),
+        RetrievalResult(
+            chunk_id="c2",
+            document_id="d1",
+            document_name="policy.pdf",
+            chunk_index=1,
+            page_number=2,
+            text="Exact CGPA eligibility threshold is 7.0.",
+            rank=2,
+            score=0.5,
+            score_type="cosine_similarity",
+        ),
+    ]
+    bm25_results = [
+        RetrievalResult(
+            chunk_id="c2",
+            document_id="d1",
+            document_name="policy.pdf",
+            chunk_index=1,
+            page_number=2,
+            text="Exact CGPA eligibility threshold is 7.0.",
+            rank=1,
+            score=4.0,
+            score_type="bm25",
+        ),
+        RetrievalResult(
+            chunk_id="c3",
+            document_id="d2",
+            document_name="notes.txt",
+            chunk_index=0,
+            page_number=None,
+            text="CGPA verification form instructions.",
+            rank=2,
+            score=2.0,
+            score_type="bm25",
+        ),
+    ]
+
+    hybrid = HybridRetriever(
+        vector_retriever=_StaticRetriever("vector", dense_results),
+        bm25_retriever=_StaticRetriever("bm25", bm25_results),
+        default_dense_weight=0.4,
+        default_bm25_weight=0.6,
+        candidate_pool_k=5,
+    )
+
+    results = hybrid.retrieve("CGPA eligibility", top_k=3)
+    # Normalized dense: c1=1.0, c2=0.0, c3=0.0 (absent)
+    # Normalized bm25:  c2=1.0, c3=0.0, c1=0.0 (absent)
+    # Hybrid (0.4 / 0.6): c2=0.6, c1=0.4, c3=0.0
+    assert [r.chunk_id for r in results] == ["c2", "c1", "c3"]
+    assert [r.rank for r in results] == [1, 2, 3]
+    assert results[0].score == pytest.approx(0.6)
+    assert results[0].score_type == "hybrid_weighted_sum"
+    assert results[0].dense_score == pytest.approx(0.5)
+    assert results[0].bm25_score == pytest.approx(4.0)
+    assert results[0].normalized_dense_score == pytest.approx(0.0)
+    assert results[0].normalized_bm25_score == pytest.approx(1.0)
+
+    assert results[1].score == pytest.approx(0.4)
+    assert results[1].dense_score == pytest.approx(0.9)
+    assert results[1].bm25_score is None
+    assert results[1].normalized_bm25_score == 0.0
+
+    assert results[2].dense_score is None
+    assert results[2].normalized_dense_score == 0.0
+    assert results[2].page_number is None
+
+    with pytest.raises(ValueError, match="dense_weight"):
+        hybrid.retrieve("CGPA", top_k=3, dense_weight=-0.1, bm25_weight=0.5)
+    with pytest.raises(ValueError, match="bm25_weight"):
+        hybrid.retrieve("CGPA", top_k=3, dense_weight=0.5, bm25_weight=-0.1)
+    with pytest.raises(ValueError, match="must not both be zero"):
+        hybrid.retrieve("CGPA", top_k=3, dense_weight=0.0, bm25_weight=0.0)
+
+
+def test_retrieval_service_reranks_across_vector_bm25_and_hybrid(tmp_path: Path) -> None:
+    """Reranking must work cleanly after vector, bm25, and hybrid strategies."""
+    embedder = _make_embedding_service()
+    store = VectorStore(persist_directory=tmp_path / "chroma_all", collection_name="all_strats")
+    chunks = [
+        ChunkData(
+            chunk_id="c_place",
+            document_id="doc_1",
+            document_name="policy.pdf",
+            chunk_index=0,
+            page_number=1,
+            text="Placement eligibility requires 7.0 CGPA.",
+        ),
+        ChunkData(
+            chunk_id="c_lib",
+            document_id="doc_2",
+            document_name="library.txt",
+            chunk_index=0,
+            page_number=None,
+            text="Library issues five books and placement guides.",
+        ),
+    ]
+    store.add_chunks(chunks, embedder.embed_documents([c.text for c in chunks]))
+
+    bm25 = BM25Service()
+    bm25.build_bm25_index(chunks)
+
+    vector_ret = VectorRetriever(embedding_service=embedder, vector_store=store)
+    bm25_ret = BM25Retriever(bm25_service=bm25)
+    hybrid_ret = HybridRetriever(vector_retriever=vector_ret, bm25_retriever=bm25_ret)
+    reranker = RerankingService(model_name="const-reranker", model=_ConstantRerankerModel())
+
+    service = RetrievalService(
+        retrievers={"vector": vector_ret, "bm25": bm25_ret, "hybrid": hybrid_ret},
+        reranking_service=reranker,
+    )
+    assert service.supported_strategies == ["bm25", "hybrid", "vector"]
+
+    for strategy in ("vector", "bm25", "hybrid"):
+        reranked = service.search(
+            "placement",
+            strategy=strategy,
+            top_k=2,
+            rerank=True,
+            initial_top_k=2,
+        )
+        assert len(reranked) == 2
+        assert reranked[0].chunk_id == "c_lib"
+        assert reranked[0].reranked is True
+        assert reranked[0].reranker_score == 5.0
+        assert reranked[0].original_rank is not None
+        assert reranked[0].original_score is not None
+        if strategy == "hybrid":
+            assert reranked[0].normalized_dense_score is not None
+            assert reranked[0].normalized_bm25_score is not None

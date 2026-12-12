@@ -199,6 +199,8 @@ class GenerationService:
         query: str,
         top_k: int | None = None,
         strategy: str = "vector",
+        dense_weight: float | None = None,
+        bm25_weight: float | None = None,
         rerank: bool | None = None,
         initial_top_k: int | None = None,
         use_extractive_fallback: bool = True,
@@ -220,6 +222,8 @@ class GenerationService:
             top_k=resolved_top_k,
             rerank=use_rerank,
             initial_top_k=initial_top_k,
+            dense_weight=dense_weight,
+            bm25_weight=bm25_weight,
         )
         was_reranked = any(result.reranked for result in retrieval_results)
         reranker_model = self.retrieval_service.reranker_model_name if was_reranked else None

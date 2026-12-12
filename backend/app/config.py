@@ -22,6 +22,16 @@ def _resolve_project_path(raw_path: str) -> Path:
     return (PROJECT_ROOT / candidate).resolve()
 
 
+def validate_hybrid_weights(dense_weight: float, bm25_weight: float) -> None:
+    """Validate hybrid retrieval fusion weights (non-negative, not both zero)."""
+    if dense_weight < 0:
+        raise ValueError(f"dense_weight must be >= 0, got {dense_weight}.")
+    if bm25_weight < 0:
+        raise ValueError(f"bm25_weight must be >= 0, got {bm25_weight}.")
+    if dense_weight + bm25_weight <= 0:
+        raise ValueError("dense_weight and bm25_weight must not both be zero.")
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and `.env`."""
 
@@ -54,6 +64,8 @@ class Settings(BaseSettings):
     initial_retrieval_top_k: int = 20
     rerank_candidates: int = 20
     final_top_k: int = 5
+    dense_weight: float = 0.5
+    bm25_weight: float = 0.5
     reranking_enabled: bool = False
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
@@ -84,6 +96,7 @@ class Settings(BaseSettings):
             raise ValueError("RERANK_CANDIDATES must be greater than 0.")
         if self.final_top_k <= 0:
             raise ValueError("FINAL_TOP_K must be greater than 0.")
+        validate_hybrid_weights(self.dense_weight, self.bm25_weight)
         if self.ollama_timeout_seconds <= 0:
             raise ValueError("OLLAMA_TIMEOUT_SECONDS must be greater than 0.")
         return self

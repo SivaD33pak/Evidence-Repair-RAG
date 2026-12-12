@@ -5,7 +5,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
-from backend.app.api.dependencies import get_embedding_service, get_vector_store
+from backend.app.api.dependencies import (
+    get_bm25_service,
+    get_embedding_service,
+    get_vector_store,
+)
 from backend.app.config import Settings, get_settings
 from backend.app.database import get_db
 from backend.app.models.chunk import Chunk
@@ -18,6 +22,7 @@ from backend.app.schemas.document import (
     DocumentSummary,
 )
 from backend.app.services import document_service
+from backend.app.services.bm25_service import BM25Service
 from backend.app.services.document_service import DocumentNotFoundError
 from backend.app.services.embedding_service import EmbeddingError, EmbeddingService
 from backend.app.services.ingestion_service import (
@@ -68,6 +73,7 @@ async def upload_document(
     settings: Annotated[Settings, Depends(get_settings)],
     embedding_service: Annotated[EmbeddingService, Depends(get_embedding_service)],
     vector_store: Annotated[VectorStore, Depends(get_vector_store)],
+    bm25_service: Annotated[BM25Service, Depends(get_bm25_service)],
 ) -> DocumentSummary:
     """Upload a PDF or TXT document, extract text, chunk, embed, and index it."""
     file_bytes = await file.read()
@@ -79,6 +85,7 @@ async def upload_document(
             settings=settings,
             embedding_service=embedding_service,
             vector_store=vector_store,
+            bm25_service=bm25_service,
         )
     except (UnsupportedFileError, EmptyFileError, TextExtractionError, ValueError) as exc:
         raise HTTPException(
@@ -151,6 +158,7 @@ def delete_document(
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     vector_store: Annotated[VectorStore, Depends(get_vector_store)],
+    bm25_service: Annotated[BM25Service, Depends(get_bm25_service)],
 ) -> DocumentDeleteResponse:
     """Delete an ingested document, its chunks, its vectors, and its stored file."""
     try:
@@ -159,6 +167,7 @@ def delete_document(
             document_id=document_id,
             settings=settings,
             vector_store=vector_store,
+            bm25_service=bm25_service,
         )
     except DocumentNotFoundError as exc:
         raise HTTPException(

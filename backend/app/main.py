@@ -10,8 +10,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from backend.app.api import documents, generation, retrieval
+from backend.app.api.dependencies import get_bm25_service
 from backend.app.config import settings
-from backend.app.database import init_db
+from backend.app.database import SessionLocal, get_db, init_db
+from backend.app.services.document_service import rebuild_bm25_index
 
 
 def configure_logging(level_name: str) -> None:
@@ -30,12 +32,27 @@ logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
-    """Initialize required storage directories and database tables on startup."""
+async def lifespan(fastapi_app: FastAPI):
+    """Initialize storage directories, database tables, and BM25 index on startup."""
     logger.info("Starting %s backend...", settings.app_name)
     settings.ensure_directories()
     init_db()
-    logger.info("Backend initialization complete.")
+
+    bm25_provider = fastapi_app.dependency_overrides.get(get_bm25_service, get_bm25_service)
+    bm25_service = bm25_provider()
+    db_override = fastapi_app.dependency_overrides.get(get_db)
+    if db_override is not None:
+        db_gen = db_override()
+        db = next(db_gen)
+        try:
+            indexed_count = rebuild_bm25_index(db, bm25_service)
+        finally:
+            db_gen.close()
+    else:
+        with SessionLocal() as db:
+            indexed_count = rebuild_bm25_index(db, bm25_service)
+
+    logger.info("Backend initialization complete (BM25 indexed %d chunk(s)).", indexed_count)
     yield
     logger.info("Shutting down %s backend.", settings.app_name)
 

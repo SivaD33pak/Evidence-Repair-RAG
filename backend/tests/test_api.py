@@ -12,6 +12,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.api.dependencies import (
+    get_bm25_service,
     get_embedding_service,
     get_generation_service,
     get_reranking_service,
@@ -21,6 +22,7 @@ from backend.app.api.dependencies import (
 from backend.app.config import PROJECT_ROOT, Settings, get_settings
 from backend.app.database import Base, get_db
 from backend.app.main import app
+from backend.app.services.bm25_service import BM25Service
 from backend.app.services.embedding_service import EmbeddingService
 from backend.app.services.generation_service import GenerationService
 from backend.app.services.reranking_service import RerankingService
@@ -115,6 +117,7 @@ def api_client(tmp_path: Path) -> Generator[TestClient, None, None]:
         default_top_k=test_settings.final_top_k,
         max_candidates=test_settings.rerank_candidates,
     )
+    test_bm25_service = BM25Service()
 
     def _override_get_db() -> Generator[Session, None, None]:
         db = TestingSessionLocal()
@@ -127,6 +130,7 @@ def api_client(tmp_path: Path) -> Generator[TestClient, None, None]:
     app.dependency_overrides[get_settings] = lambda: test_settings
     app.dependency_overrides[get_embedding_service] = lambda: fake_embedder
     app.dependency_overrides[get_vector_store] = lambda: test_vector_store
+    app.dependency_overrides[get_bm25_service] = lambda: test_bm25_service
     app.dependency_overrides[get_reranking_service] = lambda: fake_reranker
 
     try:
@@ -331,6 +335,7 @@ def test_generation_endpoint_returns_grounded_answer_and_citations(
         retrieval_svc = get_retrieval_service(
             embedding_service=app.dependency_overrides[get_embedding_service](),
             vector_store=app.dependency_overrides[get_vector_store](),
+            bm25_service=app.dependency_overrides[get_bm25_service](),
             reranking_service=app.dependency_overrides[get_reranking_service](),
         )
         return GenerationService(
@@ -392,6 +397,7 @@ def test_generation_endpoint_handles_ollama_connection_failure_fallback(
         retrieval_svc = get_retrieval_service(
             embedding_service=app.dependency_overrides[get_embedding_service](),
             vector_store=app.dependency_overrides[get_vector_store](),
+            bm25_service=app.dependency_overrides[get_bm25_service](),
             reranking_service=app.dependency_overrides[get_reranking_service](),
         )
         return GenerationService(
@@ -464,7 +470,7 @@ def test_generation_endpoint_empty_index_and_input_validation(
 
     bad_strategy_resp = api_client.post(
         "/generation/answer",
-        json={"query": "Valid question?", "top_k": 3, "strategy": "bm25"},
+        json={"query": "Valid question?", "top_k": 3, "strategy": "invalid_strategy"},
     )
     assert bad_strategy_resp.status_code == 400
 
@@ -589,6 +595,7 @@ def test_rerank_endpoint_validation_empty_index_and_generation_rerank(
         retrieval_svc = get_retrieval_service(
             embedding_service=app.dependency_overrides[get_embedding_service](),
             vector_store=app.dependency_overrides[get_vector_store](),
+            bm25_service=app.dependency_overrides[get_bm25_service](),
             reranking_service=app.dependency_overrides[get_reranking_service](),
         )
         return GenerationService(
@@ -615,3 +622,250 @@ def test_rerank_endpoint_validation_empty_index_and_generation_rerank(
     assert "Library borrowing limit" in gen_body["retrieval_results"][0]["text"]
     assert gen_body["retrieval_results"][0]["reranked"] is True
     assert gen_body["sources"][0]["chunk_id"] == gen_body["retrieval_results"][0]["chunk_id"]
+
+
+def test_unified_search_endpoint_across_vector_bm25_hybrid_and_rerank(
+    api_client: TestClient,
+) -> None:
+    """POST /retrieval/search must support vector, bm25, hybrid, reranking, and deletion sync."""
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "Placement eligibility requires a minimum 7.0 CGPA.",
+            "Library borrowing rules allow five books per student.",
+        ]
+    )
+    upload_pdf = api_client.post(
+        "/documents/upload",
+        files={"file": ("campus_guide.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert upload_pdf.status_code == 201
+    pdf_doc_id = upload_pdf.json()["document_id"]
+
+    upload_txt = api_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "scholarship.txt",
+                b"Merit scholarship deadline is October 15 every year.",
+                "text/plain",
+            )
+        },
+    )
+    assert upload_txt.status_code == 201
+
+    # 1. Vector strategy
+    vec_resp = api_client.post(
+        "/retrieval/search",
+        json={"query": "placement CGPA", "strategy": "vector", "top_k": 2, "rerank": False},
+    )
+    assert vec_resp.status_code == 200
+    vec_body = vec_resp.json()
+    assert vec_body["strategy"] == "vector"
+    assert vec_body["dense_weight"] is None
+    assert vec_body["bm25_weight"] is None
+    assert vec_body["reranked"] is False
+    assert vec_body["results"][0]["score_type"] == "cosine_similarity"
+
+    # 2. BM25 strategy on exact keyword match
+    bm25_resp = api_client.post(
+        "/retrieval/search",
+        json={"query": "October 15 scholarship", "strategy": "bm25", "top_k": 2, "rerank": False},
+    )
+    assert bm25_resp.status_code == 200
+    bm25_body = bm25_resp.json()
+    assert bm25_body["strategy"] == "bm25"
+    assert bm25_body["dense_weight"] is None
+    assert bm25_body["bm25_weight"] is None
+    assert len(bm25_body["results"]) == 1
+    assert bm25_body["results"][0]["document_name"] == "scholarship.txt"
+    assert bm25_body["results"][0]["page_number"] is None
+    assert bm25_body["results"][0]["score_type"] == "bm25"
+
+    # 3. Hybrid strategy without rerank
+    hyb_resp = api_client.post(
+        "/retrieval/search",
+        json={
+            "query": "placement CGPA",
+            "strategy": "hybrid",
+            "top_k": 3,
+            "dense_weight": 0.4,
+            "bm25_weight": 0.6,
+            "rerank": False,
+        },
+    )
+    assert hyb_resp.status_code == 200
+    hyb_body = hyb_resp.json()
+    assert hyb_body["strategy"] == "hybrid"
+    assert hyb_body["dense_weight"] == 0.4
+    assert hyb_body["bm25_weight"] == 0.6
+    assert hyb_body["reranked"] is False
+    assert hyb_body["results"][0]["score_type"] == "hybrid_weighted_sum"
+    assert hyb_body["results"][0]["normalized_dense_score"] is not None
+    assert hyb_body["results"][0]["normalized_bm25_score"] is not None
+
+    # 4. Hybrid strategy with rerank=True
+    hyb_rerank_resp = api_client.post(
+        "/retrieval/search",
+        json={
+            "query": "placement CGPA",
+            "strategy": "hybrid",
+            "top_k": 2,
+            "dense_weight": 0.5,
+            "bm25_weight": 0.5,
+            "rerank": True,
+        },
+    )
+    assert hyb_rerank_resp.status_code == 200
+    rr_body = hyb_rerank_resp.json()
+    assert rr_body["reranked"] is True
+    assert rr_body["reranker_model"] == "api-test-reranker"
+    assert rr_body["results"][0]["reranked"] is True
+    assert rr_body["results"][0]["original_score_type"] == "hybrid_weighted_sum"
+
+    # 5. Deleting a document must remove its chunks from BM25 too
+    assert api_client.delete(f"/documents/{pdf_doc_id}").status_code == 200
+    after_del = api_client.post(
+        "/retrieval/search",
+        json={"query": "minimum 7.0 CGPA", "strategy": "bm25", "top_k": 5, "rerank": False},
+    )
+    assert after_del.status_code == 200
+    assert after_del.json()["results"] == []
+
+
+def test_search_endpoint_validation_and_generation_hybrid(api_client: TestClient) -> None:
+    """Invalid weights/strategies must fail cleanly and /generation/answer supports hybrid."""
+    assert (
+        api_client.post(
+            "/retrieval/search",
+            json={"query": "ok", "strategy": "hybrid", "dense_weight": 0.0, "bm25_weight": 0.0},
+        ).status_code
+        == 422
+    )
+    assert (
+        api_client.post(
+            "/retrieval/search",
+            json={"query": "ok", "strategy": "hybrid", "dense_weight": -0.5, "bm25_weight": 0.5},
+        ).status_code
+        == 422
+    )
+    assert (
+        api_client.post(
+            "/retrieval/search",
+            json={"query": "ok", "strategy": "unknown_method"},
+        ).status_code
+        == 400
+    )
+
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("rules.txt", b"Hostel gate closes at 10 PM sharp.", "text/plain")},
+        ).status_code
+        == 201
+    )
+
+    def _mock_ollama(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"model": "llama3.2", "message": {"role": "assistant", "content": "10 PM."}},
+        )
+
+    def _override_gen() -> GenerationService:
+        retrieval_svc = get_retrieval_service(
+            embedding_service=app.dependency_overrides[get_embedding_service](),
+            vector_store=app.dependency_overrides[get_vector_store](),
+            bm25_service=app.dependency_overrides[get_bm25_service](),
+            reranking_service=app.dependency_overrides[get_reranking_service](),
+        )
+        return GenerationService(
+            retrieval_service=retrieval_svc,
+            http_client=httpx.Client(transport=httpx.MockTransport(_mock_ollama)),
+        )
+
+    app.dependency_overrides[get_generation_service] = _override_gen
+
+    gen_resp = api_client.post(
+        "/generation/answer",
+        json={
+            "query": "When does the hostel gate close?",
+            "strategy": "hybrid",
+            "dense_weight": 0.3,
+            "bm25_weight": 0.7,
+            "top_k": 1,
+            "rerank": False,
+        },
+    )
+    assert gen_resp.status_code == 200
+    body = gen_resp.json()
+    assert body["answer"] == "10 PM."
+    assert body["retrieval_results"][0]["score_type"] == "hybrid_weighted_sum"
+
+
+def test_startup_hydrates_bm25_index_from_sqlite(tmp_path: Path) -> None:
+    """Backend lifespan must rebuild the BM25 index from existing SQLite chunks on startup."""
+    from backend.app.models.chunk import Chunk
+    from backend.app.models.document import Document
+
+    db_path = tmp_path / "startup.db"
+    test_settings = Settings(
+        database_url=f"sqlite:///{db_path}",
+        upload_directory=str(tmp_path / "uploads"),
+        vector_database_path=str(tmp_path / "chroma"),
+        chroma_collection_name="startup_test",
+    )
+    test_settings.ensure_directories()
+
+    engine = create_engine(test_settings.database_url, connect_args={"check_same_thread": False})
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    with TestingSessionLocal() as db:
+        db.add(
+            Document(
+                id="doc_seed",
+                document_name="seed.txt",
+                file_type="txt",
+                file_path=str(tmp_path / "uploads" / "seed.txt"),
+                file_size_bytes=42,
+                page_count=None,
+                chunk_count=1,
+                ingestion_status="completed",
+            )
+        )
+        db.add(
+            Chunk(
+                id="doc_seed_chunk_0000",
+                document_id="doc_seed",
+                document_name="seed.txt",
+                chunk_index=0,
+                page_number=None,
+                text="Persisted startup keyword zymurgy policy.",
+            )
+        )
+        db.commit()
+
+    def _override_db() -> Generator[Session, None, None]:
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    startup_bm25 = BM25Service()
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_bm25_service] = lambda: startup_bm25
+
+    try:
+        with TestClient(app) as client:
+            resp = client.post(
+                "/retrieval/search",
+                json={"query": "zymurgy", "strategy": "bm25", "top_k": 3, "rerank": False},
+            )
+            assert resp.status_code == 200
+            results = resp.json()["results"]
+            assert len(results) == 1
+            assert results[0]["chunk_id"] == "doc_seed_chunk_0000"
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()

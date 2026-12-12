@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from backend.app.config import Settings
 from backend.app.models.chunk import Chunk
 from backend.app.models.document import Document
+from backend.app.services.bm25_service import BM25Service
 from backend.app.services.chunking_service import chunk_segments
 from backend.app.services.embedding_service import EmbeddingService
 from backend.app.services.ingestion_service import (
@@ -24,6 +25,14 @@ class DocumentNotFoundError(Exception):
     """Raised when a requested document_id does not exist."""
 
 
+def rebuild_bm25_index(db: Session, bm25_service: BM25Service) -> int:
+    """Rebuild the in-memory BM25 index from all persisted SQLite chunks."""
+    stmt = select(Chunk).order_by(Chunk.document_id.asc(), Chunk.chunk_index.asc())
+    all_chunks = list(db.scalars(stmt).all())
+    bm25_service.build_bm25_index(all_chunks)
+    return len(all_chunks)
+
+
 def ingest_document(
     db: Session,
     filename: str | None,
@@ -31,6 +40,7 @@ def ingest_document(
     settings: Settings,
     embedding_service: EmbeddingService | None = None,
     vector_store: VectorStore | None = None,
+    bm25_service: BM25Service | None = None,
 ) -> Document:
     """Validate, store, extract, chunk, embed, index, and persist a document."""
     document_id, safe_name, file_type, stored_path = validate_and_store_upload(
@@ -86,6 +96,8 @@ def ingest_document(
 
         db.commit()
         db.refresh(document)
+        if bm25_service is not None:
+            rebuild_bm25_index(db, bm25_service)
         return document
     except Exception:
         db.rollback()
@@ -132,6 +144,7 @@ def delete_document(
     document_id: str,
     settings: Settings,
     vector_store: VectorStore | None = None,
+    bm25_service: BM25Service | None = None,
 ) -> None:
     """Delete a document, its database chunks, its vectors, and its stored file."""
     document = get_document(db, document_id)
@@ -151,5 +164,6 @@ def delete_document(
         db.rollback()
         raise
 
-    # Phase 5+: trigger BM25 index rebuild here.
+    if bm25_service is not None:
+        rebuild_bm25_index(db, bm25_service)
     delete_stored_file(file_path, settings.upload_directory)

@@ -7,10 +7,16 @@ from typing import Annotated
 from fastapi import Depends
 
 from backend.app.config import Settings, get_settings
+from backend.app.services.bm25_service import BM25Service
 from backend.app.services.embedding_service import EmbeddingService
 from backend.app.services.generation_service import GenerationService
 from backend.app.services.reranking_service import RerankingService
-from backend.app.services.retrieval_service import RetrievalService, VectorRetriever
+from backend.app.services.retrieval_service import (
+    BM25Retriever,
+    HybridRetriever,
+    RetrievalService,
+    VectorRetriever,
+)
 from backend.app.services.vector_store import VectorStore
 
 
@@ -24,6 +30,12 @@ def _cached_embedding_service(model_name: str) -> EmbeddingService:
 def _cached_vector_store(persist_path: str, collection_name: str) -> VectorStore:
     """Return a cached VectorStore instance per persist directory and collection."""
     return VectorStore(persist_directory=persist_path, collection_name=collection_name)
+
+
+@lru_cache(maxsize=1)
+def _cached_bm25_service() -> BM25Service:
+    """Return the singleton BM25Service instance."""
+    return BM25Service()
 
 
 @lru_cache(maxsize=4)
@@ -55,6 +67,11 @@ def get_vector_store(
     return _cached_vector_store(resolved_path, settings.chroma_collection_name)
 
 
+def get_bm25_service() -> BM25Service:
+    """Provide the singleton BM25Service instance."""
+    return _cached_bm25_service()
+
+
 def get_reranking_service(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> RerankingService:
@@ -69,15 +86,26 @@ def get_reranking_service(
 def get_retrieval_service(
     embedding_service: Annotated[EmbeddingService, Depends(get_embedding_service)],
     vector_store: Annotated[VectorStore, Depends(get_vector_store)],
+    bm25_service: Annotated[BM25Service | None, Depends(get_bm25_service)] = None,
     reranking_service: Annotated[RerankingService | None, Depends(get_reranking_service)] = None,
 ) -> RetrievalService:
-    """Provide a RetrievalService wired with registered retrieval strategies and reranker."""
+    """Provide a RetrievalService wired with vector, BM25, hybrid, and reranking."""
+    resolved_bm25 = get_bm25_service() if bm25_service is None else bm25_service
     vector_retriever = VectorRetriever(
         embedding_service=embedding_service,
         vector_store=vector_store,
     )
+    bm25_retriever = BM25Retriever(bm25_service=resolved_bm25)
+    hybrid_retriever = HybridRetriever(
+        vector_retriever=vector_retriever,
+        bm25_retriever=bm25_retriever,
+    )
     return RetrievalService(
-        retrievers={"vector": vector_retriever},
+        retrievers={
+            "vector": vector_retriever,
+            "bm25": bm25_retriever,
+            "hybrid": hybrid_retriever,
+        },
         reranking_service=reranking_service,
     )
 

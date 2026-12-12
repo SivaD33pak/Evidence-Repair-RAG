@@ -1,7 +1,8 @@
 """Pydantic schemas for grounded RAG answer generation and source citations."""
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from backend.app.config import validate_hybrid_weights
 from backend.app.schemas.retrieval import RetrievalResult
 
 
@@ -22,6 +23,8 @@ class GenerationRequest(BaseModel):
     query: str
     top_k: int | None = Field(default=None, gt=0)
     strategy: str = "vector"
+    dense_weight: float | None = Field(default=None, ge=0.0)
+    bm25_weight: float | None = Field(default=None, ge=0.0)
     rerank: bool | None = None
     initial_top_k: int | None = Field(default=None, gt=0)
     use_extractive_fallback: bool = True
@@ -34,6 +37,13 @@ class GenerationRequest(BaseModel):
         if not stripped:
             raise ValueError("Query must not be empty or whitespace-only.")
         return stripped
+
+    @model_validator(mode="after")
+    def validate_weights_not_both_zero(self) -> "GenerationRequest":
+        """Reject explicit weights when both dense_weight and bm25_weight are zero."""
+        if self.dense_weight is not None and self.bm25_weight is not None:
+            validate_hybrid_weights(self.dense_weight, self.bm25_weight)
+        return self
 
 
 class GenerationResponse(BaseModel):

@@ -16,6 +16,8 @@ from backend.app.schemas.retrieval import (
     RerankRequest,
     RerankResponse,
     RetrievalResult,
+    SearchRequest,
+    SearchResponse,
     VectorSearchRequest,
     VectorSearchResponse,
 )
@@ -31,6 +33,8 @@ __all__ = [
     "RerankRequest",
     "RerankResponse",
     "RetrievalResult",
+    "SearchRequest",
+    "SearchResponse",
     "SourceCitation",
     "VectorSearchRequest",
     "VectorSearchResponse",

@@ -1,6 +1,16 @@
-"""Pydantic schemas for vector retrieval and cross-encoder reranking."""
+"""Pydantic schemas for vector, BM25, hybrid retrieval, and cross-encoder reranking."""
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from backend.app.config import validate_hybrid_weights
+
+
+def _validate_non_empty_query(value: str) -> str:
+    """Reject empty or whitespace-only search queries."""
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("Query must not be empty or whitespace-only.")
+    return stripped
 
 
 class RetrievalResult(BaseModel):
@@ -20,6 +30,10 @@ class RetrievalResult(BaseModel):
     original_score_type: str | None = None
     reranker_score: float | None = None
     reranked: bool = False
+    dense_score: float | None = None
+    bm25_score: float | None = None
+    normalized_dense_score: float | None = None
+    normalized_bm25_score: float | None = None
 
 
 class VectorSearchRequest(BaseModel):
@@ -32,10 +46,7 @@ class VectorSearchRequest(BaseModel):
     @classmethod
     def validate_non_empty_query(cls, value: str) -> str:
         """Reject empty or whitespace-only search queries."""
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("Query must not be empty or whitespace-only.")
-        return stripped
+        return _validate_non_empty_query(value)
 
 
 class VectorSearchResponse(BaseModel):
@@ -47,6 +58,45 @@ class VectorSearchResponse(BaseModel):
     results: list[RetrievalResult]
 
 
+class SearchRequest(BaseModel):
+    """Unified request payload for vector, BM25, and hybrid retrieval."""
+
+    query: str
+    strategy: str = "hybrid"
+    top_k: int | None = Field(default=None, gt=0)
+    initial_top_k: int | None = Field(default=None, gt=0)
+    dense_weight: float | None = Field(default=None, ge=0.0)
+    bm25_weight: float | None = Field(default=None, ge=0.0)
+    rerank: bool | None = None
+
+    @field_validator("query")
+    @classmethod
+    def validate_non_empty_query(cls, value: str) -> str:
+        """Reject empty or whitespace-only search queries."""
+        return _validate_non_empty_query(value)
+
+    @model_validator(mode="after")
+    def validate_weights_not_both_zero(self) -> "SearchRequest":
+        """Reject explicit weights when both dense_weight and bm25_weight are zero."""
+        if self.dense_weight is not None and self.bm25_weight is not None:
+            validate_hybrid_weights(self.dense_weight, self.bm25_weight)
+        return self
+
+
+class SearchResponse(BaseModel):
+    """Unified response payload across vector, BM25, and hybrid retrieval strategies."""
+
+    query: str
+    strategy: str
+    top_k: int
+    initial_top_k: int | None = None
+    dense_weight: float | None = None
+    bm25_weight: float | None = None
+    reranked: bool
+    reranker_model: str | None = None
+    results: list[RetrievalResult]
+
+
 class RerankRequest(BaseModel):
     """Request payload for retrieval with optional Cross-Encoder reranking."""
 
@@ -54,6 +104,8 @@ class RerankRequest(BaseModel):
     initial_top_k: int | None = Field(default=None, gt=0)
     top_k: int | None = Field(default=None, gt=0)
     strategy: str = "vector"
+    dense_weight: float | None = Field(default=None, ge=0.0)
+    bm25_weight: float | None = Field(default=None, ge=0.0)
     rerank: bool = True
     candidates: list[RetrievalResult] | None = None
 
@@ -61,10 +113,14 @@ class RerankRequest(BaseModel):
     @classmethod
     def validate_non_empty_query(cls, value: str) -> str:
         """Reject empty or whitespace-only search queries."""
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("Query must not be empty or whitespace-only.")
-        return stripped
+        return _validate_non_empty_query(value)
+
+    @model_validator(mode="after")
+    def validate_weights_not_both_zero(self) -> "RerankRequest":
+        """Reject explicit weights when both dense_weight and bm25_weight are zero."""
+        if self.dense_weight is not None and self.bm25_weight is not None:
+            validate_hybrid_weights(self.dense_weight, self.bm25_weight)
+        return self
 
 
 class RerankResponse(BaseModel):
