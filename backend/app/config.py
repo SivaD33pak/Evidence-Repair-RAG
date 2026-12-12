@@ -51,6 +51,8 @@ class Settings(BaseSettings):
 
     # Document ingestion and chunking
     upload_directory: str = "./data/uploads"
+    datasets_directory: str = "./data/datasets"
+    experiments_directory: str = "./data/experiments"
     chunk_size: int = 500
     chunk_overlap: int = 50
 
@@ -117,6 +119,8 @@ class Settings(BaseSettings):
     def ensure_directories(self) -> None:
         """Create required local storage directories if they do not exist."""
         Path(self.upload_directory).mkdir(parents=True, exist_ok=True)
+        Path(self.datasets_directory).mkdir(parents=True, exist_ok=True)
+        Path(self.experiments_directory).mkdir(parents=True, exist_ok=True)
         Path(self.vector_database_path).mkdir(parents=True, exist_ok=True)
         self.apply_cache_environment()
 

@@ -81,12 +81,16 @@ def _make_pdf_bytes(pages: list[str]) -> bytes:
 def api_client(tmp_path: Path) -> Generator[TestClient, None, None]:
     """Create an isolated TestClient with temp SQLite, uploads, and ChromaDB."""
     upload_dir = tmp_path / "uploads"
+    datasets_dir = tmp_path / "datasets"
+    experiments_dir = tmp_path / "experiments"
     chroma_dir = tmp_path / "chroma"
     db_path = tmp_path / "test.db"
 
     test_settings = Settings(
         database_url=f"sqlite:///{db_path}",
         upload_directory=str(upload_dir),
+        datasets_directory=str(datasets_dir),
+        experiments_directory=str(experiments_dir),
         vector_database_path=str(chroma_dir),
         chroma_collection_name="test_api_collection",
         chunk_size=120,
@@ -887,3 +891,204 @@ def test_startup_hydrates_bm25_index_from_sqlite(tmp_path: Path) -> None:
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
+
+
+def test_dataset_crud_and_chunk_id_validation(api_client: TestClient) -> None:
+    """Dataset and question endpoints must validate chunk existence and support CRUD."""
+    upload = api_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "policy.txt",
+                b"Placement eligibility requires 7.0 CGPA. Library limit is five books.",
+                "text/plain",
+            )
+        },
+    )
+    assert upload.status_code == 201
+    doc_id = upload.json()["document_id"]
+    chunks = api_client.get(f"/documents/{doc_id}/chunks").json()["chunks"]
+    assert len(chunks) >= 1
+    chunk_id = chunks[0]["chunk_id"]
+
+    # Create dataset
+    ds_resp = api_client.post(
+        "/datasets",
+        json={"dataset_name": "Campus Eval", "description": "Unit test dataset"},
+    )
+    assert ds_resp.status_code == 201
+    dataset_id = ds_resp.json()["dataset_id"]
+    assert ds_resp.json()["question_count"] == 0
+
+    # Reject empty relevant_chunk_ids (422) and non-existent chunk IDs (400)
+    assert (
+        api_client.post(
+            f"/datasets/{dataset_id}/questions",
+            json={"question_text": "What CGPA?", "relevant_chunk_ids": []},
+        ).status_code
+        == 422
+    )
+    bad_chunk = api_client.post(
+        f"/datasets/{dataset_id}/questions",
+        json={"question_text": "What CGPA?", "relevant_chunk_ids": ["nonexistent_chunk"]},
+    )
+    assert bad_chunk.status_code == 400
+    assert "nonexistent_chunk" in bad_chunk.json()["detail"]
+
+    # Add valid question
+    q_resp = api_client.post(
+        f"/datasets/{dataset_id}/questions",
+        json={
+            "question_text": "What is the minimum placement CGPA?",
+            "relevant_chunk_ids": [chunk_id, chunk_id],
+        },
+    )
+    assert q_resp.status_code == 201
+    question_id = q_resp.json()["question_id"]
+    assert q_resp.json()["relevant_chunk_ids"] == [chunk_id]
+
+    # Update question
+    upd_resp = api_client.put(
+        f"/datasets/{dataset_id}/questions/{question_id}",
+        json={"question_text": "Updated placement CGPA question?"},
+    )
+    assert upd_resp.status_code == 200
+    assert upd_resp.json()["question_text"] == "Updated placement CGPA question?"
+
+    # List & Get dataset
+    list_resp = api_client.get("/datasets")
+    assert list_resp.status_code == 200
+    assert list_resp.json()["total"] == 1
+    assert list_resp.json()["datasets"][0]["question_count"] == 1
+
+    detail_resp = api_client.get(f"/datasets/{dataset_id}")
+    assert detail_resp.status_code == 200
+    assert len(detail_resp.json()["questions"]) == 1
+
+    # Delete question
+    del_resp = api_client.delete(f"/datasets/{dataset_id}/questions/{question_id}")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] is True
+    assert api_client.get(f"/datasets/{dataset_id}").json()["question_count"] == 0
+
+
+def test_run_experiments_across_strategies_rerank_and_persistence(
+    api_client: TestClient,
+) -> None:
+    """Experiments must run across vector, bm25, hybrid (+rerank) and record only used config."""
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "Placement eligibility requires a minimum 7.0 CGPA and zero backlogs.",
+            "Library borrowing rules allow five books per undergraduate student.",
+        ]
+    )
+    upload = api_client.post(
+        "/documents/upload",
+        files={"file": ("handbook.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert upload.status_code == 201
+    doc_id = upload.json()["document_id"]
+    chunks = api_client.get(f"/documents/{doc_id}/chunks").json()["chunks"]
+    placement_chunk_id = next(c["chunk_id"] for c in chunks if "7.0 CGPA" in c["text"])
+    library_chunk_id = next(c["chunk_id"] for c in chunks if "five books" in c["text"])
+
+    ds = api_client.post("/datasets", json={"dataset_name": "Handbook Eval"}).json()
+    dataset_id = ds["dataset_id"]
+
+    # Empty dataset cannot run an experiment
+    assert (
+        api_client.post(
+            "/experiments/run",
+            json={"dataset_id": dataset_id, "retrieval_strategy": "vector", "top_k": 2},
+        ).status_code
+        == 400
+    )
+
+    api_client.post(
+        f"/datasets/{dataset_id}/questions",
+        json={
+            "question_text": "What is the minimum placement CGPA?",
+            "relevant_chunk_ids": [placement_chunk_id],
+        },
+    )
+    api_client.post(
+        f"/datasets/{dataset_id}/questions",
+        json={
+            "question_text": "How many library books can students borrow?",
+            "relevant_chunk_ids": [library_chunk_id],
+        },
+    )
+
+    # 1. BM25 without reranking -> embedding_model, dense_weight, bm25_weight, reranker_model=None
+    bm25_exp = api_client.post(
+        "/experiments/run",
+        json={
+            "dataset_id": dataset_id,
+            "retrieval_strategy": "bm25",
+            "top_k": 2,
+            "reranking_enabled": False,
+        },
+    )
+    assert bm25_exp.status_code == 201
+    bm25_body = bm25_exp.json()
+    assert bm25_body["retrieval_strategy"] == "bm25"
+    assert bm25_body["embedding_model"] is None
+    assert bm25_body["dense_weight"] is None
+    assert bm25_body["bm25_weight"] is None
+    assert bm25_body["reranking_enabled"] is False
+    assert bm25_body["reranker_model"] is None
+    assert bm25_body["labeled_question_count"] == 2
+    assert bm25_body["hit_rate_at_k"] == pytest.approx(1.0)
+    assert bm25_body["avg_latency_ms"] >= 0.0
+    assert Path(bm25_body["trace_file_path"]).exists()
+
+    # 2. Vector without reranking -> embedding_model recorded, weights=None
+    vec_exp = api_client.post(
+        "/experiments/run",
+        json={
+            "dataset_id": dataset_id,
+            "retrieval_strategy": "vector",
+            "top_k": 2,
+            "reranking_enabled": False,
+        },
+    )
+    assert vec_exp.status_code == 201
+    vec_body = vec_exp.json()
+    assert vec_body["embedding_model"] == "api-test-embedder"
+    assert vec_body["dense_weight"] is None
+    assert vec_body["bm25_weight"] is None
+    assert vec_body["reranker_model"] is None
+
+    # 3. Hybrid with reranking -> weights, embedding_model, and reranker_model all recorded
+    hyb_exp = api_client.post(
+        "/experiments/run",
+        json={
+            "dataset_id": dataset_id,
+            "retrieval_strategy": "hybrid",
+            "top_k": 2,
+            "dense_weight": 0.5,
+            "bm25_weight": 0.5,
+            "reranking_enabled": True,
+        },
+    )
+    assert hyb_exp.status_code == 201
+    hyb_body = hyb_exp.json()
+    assert hyb_body["retrieval_strategy"] == "hybrid"
+    assert hyb_body["embedding_model"] == "api-test-embedder"
+    assert hyb_body["dense_weight"] == 0.5
+    assert hyb_body["bm25_weight"] == 0.5
+    assert hyb_body["reranking_enabled"] is True
+    assert hyb_body["reranker_model"] == "api-test-reranker"
+    assert len(hyb_body["question_results"]) == 2
+    assert hyb_body["question_results"][0]["retrieved_chunks"][0]["reranked"] is True
+
+    # List & get saved experiments
+    list_exp = api_client.get("/experiments")
+    assert list_exp.status_code == 200
+    assert list_exp.json()["total"] == 3
+
+    fetched = api_client.get(f"/experiments/{hyb_body['experiment_id']}")
+    assert fetched.status_code == 200
+    assert fetched.json()["experiment_id"] == hyb_body["experiment_id"]
+    assert len(fetched.json()["question_results"]) == 2
+

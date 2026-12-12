@@ -9,7 +9,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from backend.app.api import documents, generation, retrieval
+from backend.app.api import datasets, documents, experiments, generation, retrieval
 from backend.app.api.dependencies import get_bm25_service
 from backend.app.config import settings
 from backend.app.database import SessionLocal, get_db, init_db
@@ -101,6 +101,8 @@ async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSON
 app.include_router(documents.router)
 app.include_router(retrieval.router)
 app.include_router(generation.router)
+app.include_router(datasets.router)
+app.include_router(experiments.router)
 
 
 @app.get("/health", tags=["Health"])

@@ -1,11 +1,28 @@
 """Pydantic schemas for Evidence-Repair RAG."""
 
 from backend.app.schemas.chunk import ChunkResponse
+from backend.app.schemas.dataset import (
+    DatasetCreate,
+    DatasetDetailResponse,
+    DatasetListResponse,
+    DatasetSummary,
+    QuestionCreate,
+    QuestionDeleteResponse,
+    QuestionResponse,
+    QuestionUpdate,
+)
 from backend.app.schemas.document import (
     DocumentChunksResponse,
     DocumentDeleteResponse,
     DocumentListResponse,
     DocumentSummary,
+)
+from backend.app.schemas.experiment import (
+    ExperimentDetailResponse,
+    ExperimentListResponse,
+    ExperimentRunRequest,
+    ExperimentSummary,
+    QuestionEvaluationResult,
 )
 from backend.app.schemas.generation import (
     GenerationRequest,
@@ -24,12 +41,25 @@ from backend.app.schemas.retrieval import (
 
 __all__ = [
     "ChunkResponse",
+    "DatasetCreate",
+    "DatasetDetailResponse",
+    "DatasetListResponse",
+    "DatasetSummary",
     "DocumentChunksResponse",
     "DocumentDeleteResponse",
     "DocumentListResponse",
     "DocumentSummary",
+    "ExperimentDetailResponse",
+    "ExperimentListResponse",
+    "ExperimentRunRequest",
+    "ExperimentSummary",
     "GenerationRequest",
     "GenerationResponse",
+    "QuestionCreate",
+    "QuestionDeleteResponse",
+    "QuestionEvaluationResult",
+    "QuestionResponse",
+    "QuestionUpdate",
     "RerankRequest",
     "RerankResponse",
     "RetrievalResult",
