@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.app.api import datasets, documents, experiments, generation, retrieval
+from backend.app.api import agentic, datasets, documents, experiments, generation, retrieval
 from backend.app.api.dependencies import get_bm25_service
 from backend.app.config import settings
 from backend.app.database import SessionLocal, get_db, init_db
@@ -120,6 +120,7 @@ app.include_router(retrieval.router)
 app.include_router(generation.router)
 app.include_router(datasets.router)
 app.include_router(experiments.router)
+app.include_router(agentic.router)
 
 
 @app.get("/health", tags=["Health"])

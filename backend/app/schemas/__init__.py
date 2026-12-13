@@ -20,6 +20,12 @@ from backend.app.schemas.document import (
     DocumentListResponse,
     DocumentSummary,
 )
+from backend.app.schemas.evidence import (
+    EvidenceInspectionResult,
+    EvidenceInspectRequest,
+    EvidenceInspectResponse,
+    InspectionMode,
+)
 from backend.app.schemas.experiment import (
     ExperimentDetailResponse,
     ExperimentListResponse,
@@ -53,6 +59,9 @@ __all__ = [
     "DocumentDeleteResponse",
     "DocumentListResponse",
     "DocumentSummary",
+    "EvidenceInspectRequest",
+    "EvidenceInspectResponse",
+    "EvidenceInspectionResult",
     "ExperimentDetailResponse",
     "ExperimentListResponse",
     "ExperimentRunRequest",
@@ -60,6 +69,7 @@ __all__ = [
     "FailureCategory",
     "GenerationRequest",
     "GenerationResponse",
+    "InspectionMode",
     "QuestionCreate",
     "QuestionDeleteResponse",
     "QuestionEvaluationResult",

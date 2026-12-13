@@ -9,6 +9,7 @@ from fastapi import Depends
 from backend.app.config import Settings, get_settings
 from backend.app.services.bm25_service import BM25Service
 from backend.app.services.embedding_service import EmbeddingService
+from backend.app.services.evidence_inspector import EvidenceInspector
 from backend.app.services.generation_service import GenerationService
 from backend.app.services.reranking_service import RerankingService
 from backend.app.services.retrieval_service import (
@@ -126,4 +127,19 @@ def get_generation_service(
         ollama_base_url=settings.ollama_base_url,
         ollama_model=settings.ollama_model,
         timeout_seconds=settings.ollama_timeout_seconds,
+    )
+
+
+def get_evidence_inspector(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> EvidenceInspector:
+    """Provide an EvidenceInspector configured with Phase 9 thresholds and Ollama settings."""
+    return EvidenceInspector(
+        ollama_base_url=settings.ollama_base_url,
+        ollama_model=settings.ollama_model,
+        timeout_seconds=settings.ollama_timeout_seconds,
+        min_relevance=settings.evidence_min_relevance,
+        min_coverage=settings.evidence_min_coverage,
+        min_completeness=settings.evidence_min_completeness,
+        inspection_mode=settings.evidence_inspection_mode,  # type: ignore[arg-type]
     )

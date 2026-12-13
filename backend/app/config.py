@@ -38,6 +38,20 @@ def validate_rrf_constant(rrf_constant: int) -> None:
         raise ValueError(f"rrf_constant must be > 0, got {rrf_constant}.")
 
 
+VALID_EVIDENCE_INSPECTION_MODES = ("heuristic", "llm", "combined")
+
+
+def validate_evidence_inspection_mode(mode: str) -> str:
+    """Normalize and validate the evidence inspection mode."""
+    normalized = mode.strip().lower()
+    if normalized not in VALID_EVIDENCE_INSPECTION_MODES:
+        allowed = ", ".join(VALID_EVIDENCE_INSPECTION_MODES)
+        raise ValueError(
+            f"evidence_inspection_mode must be one of ({allowed}), got {mode!r}."
+        )
+    return normalized
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and `.env`."""
 
@@ -83,6 +97,12 @@ class Settings(BaseSettings):
     ollama_model: str = "llama3.2"
     ollama_timeout_seconds: float = 120.0
 
+    # Phase 9: Evidence sufficiency inspection (starting defaults; tune on validation data)
+    evidence_min_relevance: float = 0.40
+    evidence_min_coverage: float = 0.50
+    evidence_min_completeness: float = 0.50
+    evidence_inspection_mode: str = "heuristic"
+
     # Optional project-local model cache paths (keeps downloads off C: drive)
     hf_home: str | None = None
     sentence_transformers_home: str | None = None
@@ -109,6 +129,18 @@ class Settings(BaseSettings):
         validate_rrf_constant(self.rrf_constant)
         if self.ollama_timeout_seconds <= 0:
             raise ValueError("OLLAMA_TIMEOUT_SECONDS must be greater than 0.")
+        for threshold_name, threshold_val in (
+            ("EVIDENCE_MIN_RELEVANCE", self.evidence_min_relevance),
+            ("EVIDENCE_MIN_COVERAGE", self.evidence_min_coverage),
+            ("EVIDENCE_MIN_COMPLETENESS", self.evidence_min_completeness),
+        ):
+            if not 0.0 <= threshold_val <= 1.0:
+                raise ValueError(
+                    f"{threshold_name} must be between 0.0 and 1.0, got {threshold_val}."
+                )
+        self.evidence_inspection_mode = validate_evidence_inspection_mode(
+            self.evidence_inspection_mode
+        )
         return self
 
     def apply_cache_environment(self) -> None:
