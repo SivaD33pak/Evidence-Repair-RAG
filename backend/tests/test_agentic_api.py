@@ -14,6 +14,7 @@ from backend.app.api.dependencies import (
     get_bm25_service,
     get_embedding_service,
     get_evidence_inspector,
+    get_failure_diagnoser,
     get_reranking_service,
     get_vector_store,
 )
@@ -23,6 +24,7 @@ from backend.app.main import app
 from backend.app.services.bm25_service import BM25Service
 from backend.app.services.embedding_service import EmbeddingError, EmbeddingService
 from backend.app.services.evidence_inspector import EvidenceInspector
+from backend.app.services.failure_diagnoser import FailureDiagnoser
 from backend.app.services.reranking_service import RerankingService
 from backend.app.services.vector_store import VectorStore
 
@@ -285,3 +287,133 @@ def test_standard_rag_endpoints_remain_unaffected(agentic_client: TestClient) ->
     )
     assert gen_resp.status_code == 200
     assert "answer" in gen_resp.json()
+
+
+def test_agentic_diagnose_empty_index_returns_potentially_unavailable(
+    agentic_client: TestClient,
+) -> None:
+    """POST /agentic/diagnose on an empty corpus diagnoses potentially_unavailable."""
+    resp = agentic_client.post(
+        "/agentic/diagnose",
+        json={"query": "What is the campus swimming pool timing?", "top_k": 5},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["original_chunk_ids"] == []
+    assert body["retrieved_chunks"] == []
+    assert body["inspection_result"]["is_sufficient"] is False
+    assert body["primary_failure"] == "potentially_unavailable"
+    assert "broader_retrieval" in body["recommended_actions"]
+    assert body["diagnosis_method"] == "rule_based"
+
+
+def test_agentic_diagnose_multipart_and_cross_strategy_probes(
+    agentic_client: TestClient,
+) -> None:
+    """POST /agentic/diagnose diagnoses multi_part_question and preserves original_chunk_ids."""
+    _upload_sample_doc(agentic_client)
+
+    resp = agentic_client.post(
+        "/agentic/diagnose",
+        json={
+            "query": "What minimum CGPA is required and what is the hostel curfew?",
+            "top_k": 5,
+            "strategy": "hybrid",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["primary_failure"] == "multi_part_question"
+    assert "query_decomposition" in body["recommended_actions"]
+    assert body["original_chunk_ids"] == [c["chunk_id"] for c in body["retrieved_chunks"]]
+    assert body["diagnostic_signals"]["cross_strategy_probed"] is True
+
+
+def test_agentic_diagnose_with_mocked_llm_and_fallback(agentic_client: TestClient) -> None:
+    """POST /agentic/diagnose supports combined LLM mode and falls back on Ollama outage."""
+    _upload_sample_doc(agentic_client)
+
+    def _ok_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "primary_failure": "keyword_mismatch",
+                            "secondary_failures": [],
+                            "recommended_actions": ["query_rewriting"],
+                            "referenced_chunk_ids": [],
+                            "explanation": "Vocabulary differs from indexed text.",
+                        }
+                    )
+                }
+            },
+        )
+
+    app.dependency_overrides[get_failure_diagnoser] = lambda: FailureDiagnoser(
+        diagnosis_mode="combined",
+        diagnosis_policy="llm_first",
+        http_client=httpx.Client(transport=httpx.MockTransport(_ok_handler)),
+    )
+    combined_resp = agentic_client.post(
+        "/agentic/diagnose",
+        json={"query": "What is the hostel curfew timing?", "top_k": 5},
+    )
+    assert combined_resp.status_code == 200
+    assert combined_resp.json()["diagnosis_method"] == "combined"
+    assert combined_resp.json()["primary_failure"] == "keyword_mismatch"
+
+    app.dependency_overrides[get_failure_diagnoser] = lambda: FailureDiagnoser(
+        diagnosis_mode="llm_assisted",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _r: (_ for _ in ()).throw(httpx.ConnectError("down"))
+            )
+        ),
+    )
+    fb_resp = agentic_client.post(
+        "/agentic/diagnose",
+        json={"query": "What is the hostel curfew timing?", "top_k": 5},
+    )
+    assert fb_resp.status_code == 200
+    assert fb_resp.json()["diagnosis_method"] == "rule_based"
+    assert fb_resp.json()["diagnostic_signals"]["fallback_used"] is True
+
+
+def test_agentic_diagnose_validation_and_service_errors(agentic_client: TestClient) -> None:
+    """POST /agentic/diagnose rejects invalid inputs (400/422) and surfaces 503 on failures."""
+    assert agentic_client.post("/agentic/diagnose", json={"query": "   "}).status_code == 422
+    assert (
+        agentic_client.post("/agentic/diagnose", json={"query": "hi", "top_k": 0}).status_code
+        == 422
+    )
+    assert (
+        agentic_client.post(
+            "/agentic/diagnose", json={"query": "hi", "diagnosis_mode": "invalid"}
+        ).status_code
+        == 422
+    )
+    assert (
+        agentic_client.post(
+            "/agentic/diagnose", json={"query": "hi", "diagnosis_policy": "invalid"}
+        ).status_code
+        == 422
+    )
+    assert (
+        agentic_client.post(
+            "/agentic/diagnose", json={"query": "hi", "strategy": "unknown_strat"}
+        ).status_code
+        == 400
+    )
+
+    class _FailingEmbedder:
+        def embed_query(self, _q: str) -> list[float]:
+            raise EmbeddingError("embedder down")
+
+    app.dependency_overrides[get_embedding_service] = lambda: _FailingEmbedder()
+    err_resp = agentic_client.post(
+        "/agentic/diagnose",
+        json={"query": "What is CGPA?", "strategy": "vector"},
+    )
+    assert err_resp.status_code == 503

@@ -14,6 +14,17 @@ from backend.app.schemas.dataset import (
     QuestionType,
     QuestionUpdate,
 )
+from backend.app.schemas.diagnosis import (
+    DiagnosisMode,
+    DiagnosisPolicy,
+    FailureDiagnoseRequest,
+    FailureDiagnoseResponse,
+    FailureDiagnosis,
+    RepairActionType,
+)
+from backend.app.schemas.diagnosis import (
+    FailureCategory as DiagnosisFailureCategory,
+)
 from backend.app.schemas.document import (
     DocumentChunksResponse,
     DocumentDeleteResponse,
@@ -55,6 +66,9 @@ __all__ = [
     "DatasetDetailResponse",
     "DatasetListResponse",
     "DatasetSummary",
+    "DiagnosisFailureCategory",
+    "DiagnosisMode",
+    "DiagnosisPolicy",
     "DocumentChunksResponse",
     "DocumentDeleteResponse",
     "DocumentListResponse",
@@ -67,6 +81,9 @@ __all__ = [
     "ExperimentRunRequest",
     "ExperimentSummary",
     "FailureCategory",
+    "FailureDiagnoseRequest",
+    "FailureDiagnoseResponse",
+    "FailureDiagnosis",
     "GenerationRequest",
     "GenerationResponse",
     "InspectionMode",
@@ -76,6 +93,7 @@ __all__ = [
     "QuestionResponse",
     "QuestionType",
     "QuestionUpdate",
+    "RepairActionType",
     "RerankRequest",
     "RerankResponse",
     "RetrievalResult",

@@ -919,3 +919,10 @@ def inspect_evidence(
         retrieved_chunks=retrieved_chunks,
         mode=mode,
     )
+
+
+# Public aliases for downstream Phase 10+ services (avoids duplicating aspect/score logic).
+extract_content_tokens = _content_tokens
+extract_query_aspects = _extract_query_aspects
+interpret_chunk_relevance = _interpret_chunk_relevance
+extract_json_object = _extract_json_object

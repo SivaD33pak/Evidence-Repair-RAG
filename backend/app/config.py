@@ -39,6 +39,8 @@ def validate_rrf_constant(rrf_constant: int) -> None:
 
 
 VALID_EVIDENCE_INSPECTION_MODES = ("heuristic", "llm", "combined")
+VALID_DIAGNOSIS_MODES = ("rule_based", "llm_assisted", "combined")
+VALID_DIAGNOSIS_POLICIES = ("rule_first", "prefer_llm_when_ambiguous", "llm_first")
 
 
 def validate_evidence_inspection_mode(mode: str) -> str:
@@ -49,6 +51,24 @@ def validate_evidence_inspection_mode(mode: str) -> str:
         raise ValueError(
             f"evidence_inspection_mode must be one of ({allowed}), got {mode!r}."
         )
+    return normalized
+
+
+def validate_diagnosis_mode(mode: str) -> str:
+    """Normalize and validate the failure diagnosis mode."""
+    normalized = mode.strip().lower()
+    if normalized not in VALID_DIAGNOSIS_MODES:
+        allowed = ", ".join(VALID_DIAGNOSIS_MODES)
+        raise ValueError(f"diagnosis_mode must be one of ({allowed}), got {mode!r}.")
+    return normalized
+
+
+def validate_diagnosis_policy(policy: str) -> str:
+    """Normalize and validate the failure diagnosis decision policy."""
+    normalized = policy.strip().lower()
+    if normalized not in VALID_DIAGNOSIS_POLICIES:
+        allowed = ", ".join(VALID_DIAGNOSIS_POLICIES)
+        raise ValueError(f"diagnosis_policy must be one of ({allowed}), got {policy!r}.")
     return normalized
 
 
@@ -103,6 +123,14 @@ class Settings(BaseSettings):
     evidence_min_completeness: float = 0.50
     evidence_inspection_mode: str = "heuristic"
 
+    # Phase 10: Retrieval failure diagnosis (starting defaults; tune on validation data)
+    diagnosis_mode: str = "rule_based"
+    diagnosis_policy: str = "prefer_llm_when_ambiguous"
+    diagnosis_low_rank_threshold: int = 3
+    diagnosis_min_lexical_overlap: float = 0.15
+    diagnosis_short_chunk_chars: int = 180
+    diagnosis_expanded_k_multiplier: int = 3
+
     # Optional project-local model cache paths (keeps downloads off C: drive)
     hf_home: str | None = None
     sentence_transformers_home: str | None = None
@@ -141,6 +169,19 @@ class Settings(BaseSettings):
         self.evidence_inspection_mode = validate_evidence_inspection_mode(
             self.evidence_inspection_mode
         )
+        self.diagnosis_mode = validate_diagnosis_mode(self.diagnosis_mode)
+        self.diagnosis_policy = validate_diagnosis_policy(self.diagnosis_policy)
+        if self.diagnosis_low_rank_threshold < 2:
+            raise ValueError("DIAGNOSIS_LOW_RANK_THRESHOLD must be >= 2.")
+        if not 0.0 <= self.diagnosis_min_lexical_overlap <= 1.0:
+            raise ValueError(
+                "DIAGNOSIS_MIN_LEXICAL_OVERLAP must be between 0.0 and 1.0, "
+                f"got {self.diagnosis_min_lexical_overlap}."
+            )
+        if self.diagnosis_short_chunk_chars <= 0:
+            raise ValueError("DIAGNOSIS_SHORT_CHUNK_CHARS must be greater than 0.")
+        if self.diagnosis_expanded_k_multiplier < 2:
+            raise ValueError("DIAGNOSIS_EXPANDED_K_MULTIPLIER must be >= 2.")
         return self
 
     def apply_cache_environment(self) -> None:
