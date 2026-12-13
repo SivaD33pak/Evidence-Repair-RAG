@@ -8,13 +8,30 @@ import altair as alt
 import pandas as pd
 
 
+def strategy_display_name(exp: dict[str, Any]) -> str:
+    """Return a readable cohort label covering all 5 Update 3 comparison modes."""
+    strategy = str(exp.get("retrieval_strategy", "")).lower()
+    reranked = bool(exp.get("reranking_enabled"))
+    if strategy == "vector":
+        return "Vector RAG + Rerank" if reranked else "Vector RAG"
+    if strategy == "bm25":
+        return "BM25 RAG + Rerank" if reranked else "BM25 RAG"
+    if strategy == "hybrid":
+        return "Hybrid RAG + Reranking" if reranked else "Weighted Hybrid RAG"
+    if strategy == "rrf":
+        return "Hybrid RAG + Reranking (RRF)" if reranked else "RRF Hybrid RAG"
+    return f"{strategy} (+Rerank)" if reranked else strategy
+
+
 def experiment_label(exp: dict[str, Any]) -> str:
     """Format a concise, unique label for an experiment across charts and tables."""
     exp_id = str(exp.get("experiment_id", ""))
     short_id = exp_id[-6:] if len(exp_id) > 6 else exp_id
-    strategy = exp.get("retrieval_strategy", "?")
+    strategy = str(exp.get("retrieval_strategy", "?"))
     top_k = exp.get("top_k", "?")
     rerank_tag = "+rerank" if exp.get("reranking_enabled") else ""
+    if strategy == "rrf" and exp.get("rrf_constant") is not None:
+        return f"rrf(c={exp['rrf_constant']}){rerank_tag} (k={top_k}, {short_id})"
     return f"{strategy}{rerank_tag} (k={top_k}, {short_id})"
 
 

@@ -134,22 +134,58 @@ def render_retrieval_passage_card(
         meta_cols[3].caption(f"Page: `{page_num if page_num is not None else 'N/A'}`")
 
         if result.get("reranked"):
+            final_rank = result.get("final_rank") or rank
             st.caption(
                 "Reranking Trace — "
                 f"Initial Rank: `{format_optional(result.get('original_rank'))}` | "
+                f"Final Rank: `{final_rank}` | "
                 f"Initial Score ({result.get('original_score_type') or 'score'}): "
                 f"`{format_optional(result.get('original_score'), precision=4)}` | "
                 f"Reranker Score: `{format_optional(result.get('reranker_score'), precision=4)}`"
             )
 
-        if result.get("dense_score") is not None or result.get("bm25_score") is not None:
-            st.caption(
-                "Hybrid Components — "
-                f"Dense raw: `{format_optional(result.get('dense_score'), precision=4)}` "
-                f"(norm: `{format_optional(result.get('normalized_dense_score'), precision=4)}`) | "
-                f"BM25 raw: `{format_optional(result.get('bm25_score'), precision=4)}` "
-                f"(norm: `{format_optional(result.get('normalized_bm25_score'), precision=4)}`)"
+        vector_score = (
+            result.get("vector_score")
+            if result.get("vector_score") is not None
+            else result.get("dense_score")
+        )
+        has_fusion_fields = any(
+            result.get(field) is not None
+            for field in (
+                "rrf_score",
+                "weighted_hybrid_score",
+                "vector_rank",
+                "bm25_rank",
+                "dense_score",
+                "vector_score",
+                "bm25_score",
             )
+        )
+        if has_fusion_fields:
+            final_rank = result.get("final_rank") or rank
+            fusion_parts = [
+                f"final_rank: `{final_rank}`",
+                f"vector_rank: `{format_optional(result.get('vector_rank'))}`",
+                f"bm25_rank: `{format_optional(result.get('bm25_rank'))}`",
+                f"vector_score: `{format_optional(vector_score, precision=4)}`",
+                f"bm25_score: `{format_optional(result.get('bm25_score'), precision=4)}`",
+            ]
+            if result.get("rrf_score") is not None:
+                fusion_parts.append(
+                    f"rrf_score: `{format_optional(result.get('rrf_score'), precision=6)}`"
+                )
+            if result.get("weighted_hybrid_score") is not None:
+                fusion_parts.append(
+                    "weighted_hybrid_score: "
+                    f"`{format_optional(result.get('weighted_hybrid_score'), precision=4)}`"
+                )
+            elif result.get("normalized_dense_score") is not None:
+                fusion_parts.append(
+                    f"norm (dense/bm25): "
+                    f"`{format_optional(result.get('normalized_dense_score'), precision=4)}` / "
+                    f"`{format_optional(result.get('normalized_bm25_score'), precision=4)}`"
+                )
+            st.caption("Rank & Fusion Trace — " + " | ".join(fusion_parts))
 
         st.text(result.get("text", ""))
 

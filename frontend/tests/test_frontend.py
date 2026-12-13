@@ -17,6 +17,8 @@ from frontend.components.charts import (
     build_metric_comparison_chart,
     build_rank_vs_relevance_chart,
     build_rerank_shift_chart,
+    experiment_label,
+    strategy_display_name,
 )
 
 FRONTEND_DIR = Path(__file__).resolve().parents[1]
@@ -146,6 +148,93 @@ def test_chart_builders_handle_empty_and_real_data() -> None:
     assert build_rerank_shift_chart(sample_chunks) is not None
     assert build_rank_vs_relevance_chart(sample_chunks, ["c1"]) is not None
 
+    assert (
+        strategy_display_name({"retrieval_strategy": "vector", "reranking_enabled": False})
+        == "Vector RAG"
+    )
+    assert (
+        strategy_display_name({"retrieval_strategy": "bm25", "reranking_enabled": False})
+        == "BM25 RAG"
+    )
+    assert (
+        strategy_display_name({"retrieval_strategy": "hybrid", "reranking_enabled": False})
+        == "Weighted Hybrid RAG"
+    )
+    assert (
+        strategy_display_name({"retrieval_strategy": "rrf", "reranking_enabled": False})
+        == "RRF Hybrid RAG"
+    )
+    assert (
+        strategy_display_name({"retrieval_strategy": "hybrid", "reranking_enabled": True})
+        == "Hybrid RAG + Reranking"
+    )
+    rrf_label = experiment_label(
+        {
+            "experiment_id": "exp_abcdef",
+            "retrieval_strategy": "rrf",
+            "rrf_constant": 60,
+            "top_k": 5,
+            "reranking_enabled": False,
+        }
+    )
+    assert "rrf(c=60)" in rrf_label
+
+
+def test_api_client_update3_rrf_and_extended_dataset_payloads() -> None:
+    """RagApiClient must forward rrf_constant and extended dataset/question fields."""
+    captured: list[tuple[str, str, dict[str, object]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        captured.append((request.method, request.url.path, body))
+        if request.url.path == "/retrieval/search" and body.get("rrf_constant") == 0:
+            return httpx.Response(
+                422,
+                json={"error": "validation_error", "detail": "rrf_constant must be > 0"},
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    mock_http = httpx.Client(transport=httpx.MockTransport(_handler))
+    client = RagApiClient(base_url="http://testserver:8000", http_client=mock_http)
+
+    client.search(query="cgpa", strategy="rrf", top_k=4, rrf_constant=60, rerank=True)
+    client.generate_answer(query="cgpa", strategy="rrf", top_k=4, rrf_constant=45)
+    client.create_dataset(dataset_name="Eval", document_collection_id="campus_policies")
+    client.add_question(
+        dataset_id="ds_1",
+        question_text="What is the Martian campus rule?",
+        relevant_chunk_ids=[],
+        expected_answer="Not mentioned in the documents.",
+        answerability="unanswerable",
+        failure_category="potentially_unavailable",
+        question_type="unanswerable",
+        document_collection_id="campus_policies",
+    )
+    client.update_question("ds_1", "q_1", {"answerability": "answerable", "expected_answer": None})
+    client.run_experiment(
+        dataset_id="ds_1",
+        retrieval_strategy="rrf",
+        top_k=5,
+        rrf_constant=60,
+        reranking_enabled=True,
+    )
+
+    assert captured[0][2]["rrf_constant"] == 60
+    assert captured[1][2]["rrf_constant"] == 45
+    assert captured[2][2]["document_collection_id"] == "campus_policies"
+    assert captured[3][2]["answerability"] == "unanswerable"
+    assert captured[3][2]["relevant_chunk_ids"] == []
+    assert captured[4] == (
+        "PUT",
+        "/datasets/ds_1/questions/q_1",
+        {"answerability": "answerable", "expected_answer": None},
+    )
+    assert captured[5][2]["rrf_constant"] == 60
+
+    with pytest.raises(BackendAPIError) as exc_info:
+        client.search(query="cgpa", strategy="rrf", rrf_constant=0)
+    assert exc_info.value.status_code == 422
+
 
 def test_all_four_pages_render_without_exception_via_mock_client() -> None:
     """Smoke-test all 4 Streamlit pages using AppTest and a mocked RagApiClient."""
@@ -229,14 +318,15 @@ def test_all_four_pages_render_without_exception_via_mock_client() -> None:
                         "experiment_id": "exp_1",
                         "dataset_id": "ds_1",
                         "dataset_name": "Demo Eval",
-                        "retrieval_strategy": "bm25",
-                        "embedding_model": None,
+                        "retrieval_strategy": "rrf",
+                        "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
                         "chunk_size": 500,
                         "chunk_overlap": 50,
                         "top_k": 3,
-                        "initial_top_k": None,
+                        "initial_top_k": 20,
                         "dense_weight": None,
                         "bm25_weight": None,
+                        "rrf_constant": 60,
                         "reranking_enabled": False,
                         "reranker_model": None,
                         "question_count": 1,
@@ -263,6 +353,10 @@ def test_all_four_pages_render_without_exception_via_mock_client() -> None:
                         "question_id": "q_1",
                         "question_text": "What is min CGPA?",
                         "status": "evaluated",
+                        "answerability": "answerable",
+                        "question_type": "factual",
+                        "failure_category": "none",
+                        "expected_answer": "7.0",
                         "relevant_chunk_ids": ["doc_1_chunk_0000"],
                         "retrieved_chunk_ids": ["doc_1_chunk_0000"],
                         "retrieved_chunks": [
@@ -274,8 +368,14 @@ def test_all_four_pages_render_without_exception_via_mock_client() -> None:
                                 "page_number": None,
                                 "text": "Minimum CGPA is 7.0.",
                                 "rank": 1,
-                                "score": 2.5,
-                                "score_type": "bm25",
+                                "final_rank": 1,
+                                "vector_rank": 1,
+                                "bm25_rank": 2,
+                                "vector_score": 0.85,
+                                "bm25_score": 3.1,
+                                "rrf_score": 0.0325,
+                                "score": 0.0325,
+                                "score_type": "rrf",
                                 "reranked": False,
                             }
                         ],

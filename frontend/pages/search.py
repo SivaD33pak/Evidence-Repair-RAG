@@ -53,7 +53,7 @@ def render() -> None:
     """Render the Search & Grounded Answer page."""
     st.title("Search & Answer")
     st.caption(
-        "Retrieve passages using vector, BM25, or weighted hybrid search, "
+        "Retrieve passages using vector, BM25, weighted hybrid, or RRF hybrid search, "
         "optionally rerank with a cross-encoder, and generate cited answers."
     )
 
@@ -65,11 +65,18 @@ def render() -> None:
         key="search_query",
     )
 
+    strategy_labels = {
+        "hybrid": "Weighted Hybrid (hybrid)",
+        "rrf": "RRF Hybrid (rrf)",
+        "vector": "Vector (vector)",
+        "bm25": "BM25 (bm25)",
+    }
     col1, col2, col3 = st.columns([2, 1, 1])
     with col1:
         strategy = st.selectbox(
             "Retrieval Strategy",
-            options=["hybrid", "vector", "bm25"],
+            options=["hybrid", "rrf", "vector", "bm25"],
+            format_func=lambda item: strategy_labels.get(item, item),
             index=0,
         )
     with col2:
@@ -79,6 +86,7 @@ def render() -> None:
 
     dense_weight: float | None = None
     bm25_weight: float | None = None
+    rrf_constant: int | None = None
     if strategy == "hybrid":
         w_col1, w_col2 = st.columns(2)
         with w_col1:
@@ -101,6 +109,16 @@ def render() -> None:
                     step=0.1,
                 )
             )
+    elif strategy == "rrf":
+        rrf_constant = int(
+            st.number_input(
+                "rrf_constant",
+                min_value=0,
+                max_value=1000,
+                value=60,
+                step=1,
+            )
+        )
 
     with st.expander("Advanced Options", expanded=False):
         override_initial = st.checkbox("Override initial_top_k candidate pool", value=False)
@@ -137,6 +155,7 @@ def render() -> None:
                 rerank=rerank,
                 dense_weight=dense_weight,
                 bm25_weight=bm25_weight,
+                rrf_constant=rrf_constant,
                 initial_top_k=initial_top_k,
             )
             st.session_state["search_last_retrieval"] = search_resp
@@ -153,6 +172,7 @@ def render() -> None:
                 rerank=rerank,
                 dense_weight=dense_weight,
                 bm25_weight=bm25_weight,
+                rrf_constant=rrf_constant,
                 initial_top_k=initial_top_k,
                 use_extractive_fallback=use_extractive_fallback,
             )
@@ -163,6 +183,7 @@ def render() -> None:
                 "top_k": top_k,
                 "dense_weight": dense_weight if strategy == "hybrid" else None,
                 "bm25_weight": bm25_weight if strategy == "hybrid" else None,
+                "rrf_constant": rrf_constant if strategy == "rrf" else None,
                 "reranked": gen_resp.get("reranked", False),
                 "reranker_model": gen_resp.get("reranker_model"),
                 "results": gen_resp.get("retrieval_results", []),
@@ -193,6 +214,10 @@ def render() -> None:
                 f"Weights (dense/bm25): "
                 f"`{format_optional(retrieval_data.get('dense_weight'))}` / "
                 f"`{format_optional(retrieval_data.get('bm25_weight'))}`"
+            )
+        if retrieval_data.get("strategy") == "rrf":
+            meta_parts.append(
+                f"rrf_constant: `{format_optional(retrieval_data.get('rrf_constant'))}`"
             )
         st.caption(" | ".join(meta_parts))
 

@@ -14,6 +14,7 @@ from frontend.components.charts import (
     build_rank_vs_relevance_chart,
     build_rerank_shift_chart,
     experiment_label,
+    strategy_display_name,
 )
 from frontend.components.ui_helpers import (
     cached_get_experiment,
@@ -85,12 +86,14 @@ def render() -> None:
     config_rows = [
         {
             "experiment_id": exp["experiment_id"],
+            "cohort": strategy_display_name(exp),
             "dataset": f"{exp['dataset_name']} ({exp['dataset_id']})",
             "strategy": exp["retrieval_strategy"],
             "top_k": exp["top_k"],
             "initial_top_k": format_optional(exp.get("initial_top_k")),
             "dense_weight": format_optional(exp.get("dense_weight")),
             "bm25_weight": format_optional(exp.get("bm25_weight")),
+            "rrf_constant": format_optional(exp.get("rrf_constant")),
             "reranking_enabled": exp["reranking_enabled"],
             "reranker_model": format_optional(exp.get("reranker_model")),
             "embedding_model": format_optional(exp.get("embedding_model")),
@@ -153,6 +156,9 @@ def render() -> None:
                 "question_id": q["question_id"],
                 "question_text": q["question_text"],
                 "status": q["status"],
+                "answerability": format_optional(q.get("answerability")),
+                "question_type": format_optional(q.get("question_type")),
+                "failure_category": format_optional(q.get("failure_category")),
                 "Precision@K": format_optional(q.get("precision_at_k"), precision=4),
                 "Recall@K": format_optional(q.get("recall_at_k"), precision=4),
                 "RR": format_optional(q.get("reciprocal_rank"), precision=4),
@@ -199,6 +205,13 @@ def render() -> None:
 
     relevant_ids = selected_q.get("relevant_chunk_ids", [])
     retrieved_chunks = selected_q.get("retrieved_chunks", [])
+    st.caption(
+        f"Answerability: `{format_optional(selected_q.get('answerability'))}` | "
+        f"Question Type: `{format_optional(selected_q.get('question_type'))}` | "
+        f"Failure Category: `{format_optional(selected_q.get('failure_category'))}`"
+    )
+    if selected_q.get("expected_answer"):
+        st.caption(f"Expected Answer: {selected_q['expected_answer']}")
     st.caption(
         "Expected `relevant_chunk_ids`: "
         + (", ".join(f"`{cid}`" for cid in relevant_ids) if relevant_ids else "None (unlabeled)")

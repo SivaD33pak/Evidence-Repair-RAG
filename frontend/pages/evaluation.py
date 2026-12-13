@@ -22,6 +22,31 @@ from frontend.components.ui_helpers import (
     render_retrieval_passage_card,
 )
 
+ANSWERABILITY_OPTIONS = ["answerable", "unanswerable", "partially_answerable"]
+FAILURE_CATEGORY_OPTIONS = [
+    "none",
+    "keyword_mismatch",
+    "semantic_retrieval_failure",
+    "keyword_retrieval_failure",
+    "ranking_failure",
+    "multi_part_question",
+    "insufficient_context",
+    "potentially_unavailable",
+]
+QUESTION_TYPE_OPTIONS: list[str | None] = [
+    None,
+    "factual",
+    "paraphrase",
+    "multi_part",
+    "context_dependent",
+    "unanswerable",
+]
+
+
+def _format_question_type(value: str | None) -> str:
+    """Format nullable question_type option for selectboxes."""
+    return "(none)" if value is None else value
+
 
 def _resolve_chunk_lookup(
     base_url: str,
@@ -62,9 +87,14 @@ def _render_experiment_results(
     m_cols[3].metric("Hit Rate@K", f"{exp['hit_rate_at_k']:.4f}")
     m_cols[4].metric("Avg Latency", f"{exp['avg_latency_ms']:.2f} ms")
 
+    rrf_info = (
+        f" | rrf_constant: `{exp['rrf_constant']}`"
+        if exp.get("rrf_constant") is not None
+        else ""
+    )
     st.caption(
         f"Dataset: `{exp['dataset_name']}` (`{exp['dataset_id']}`) | "
-        f"Strategy: `{exp['retrieval_strategy']}` | top_k: `{exp['top_k']}` | "
+        f"Strategy: `{exp['retrieval_strategy']}`{rrf_info} | top_k: `{exp['top_k']}` | "
         f"Reranked: `{exp['reranking_enabled']}` | "
         f"Labeled: `{exp['labeled_question_count']}` | "
         f"Skipped unlabeled: `{exp['skipped_unlabeled_count']}`"
@@ -80,6 +110,9 @@ def _render_experiment_results(
             "question_id": q["question_id"],
             "question_text": q["question_text"],
             "status": q["status"],
+            "answerability": format_optional(q.get("answerability")),
+            "question_type": format_optional(q.get("question_type")),
+            "failure_category": format_optional(q.get("failure_category")),
             "precision_at_k": format_optional(q.get("precision_at_k"), precision=4),
             "recall_at_k": format_optional(q.get("recall_at_k"), precision=4),
             "reciprocal_rank": format_optional(q.get("reciprocal_rank"), precision=4),
@@ -178,10 +211,18 @@ def render() -> None:
         with st.form("create_dataset_form", clear_on_submit=True):
             new_name = st.text_input("Dataset Name", placeholder="e.g., Campus Policy Eval v1")
             new_desc = st.text_area("Description (optional)", height=68)
+            new_collection_id = st.text_input(
+                "Document Collection ID (optional)",
+                placeholder="Optional collection label or specific document_id",
+            )
             create_submitted = st.form_submit_button("Create Dataset", type="primary")
         if create_submitted:
             try:
-                created = client.create_dataset(dataset_name=new_name, description=new_desc)
+                created = client.create_dataset(
+                    dataset_name=new_name,
+                    description=new_desc,
+                    document_collection_id=new_collection_id,
+                )
                 clear_frontend_caches()
                 st.success(
                     f"Created dataset `{created['dataset_name']}` (`{created['dataset_id']}`)."
@@ -211,10 +252,19 @@ def render() -> None:
         render_api_error(exc)
         return
 
+    ds_meta_parts: list[str] = []
     if ds_detail.get("description"):
-        st.caption(ds_detail["description"])
+        ds_meta_parts.append(ds_detail["description"])
+    if ds_detail.get("document_collection_id"):
+        ds_meta_parts.append(f"Collection ID: `{ds_detail['document_collection_id']}`")
+    if ds_meta_parts:
+        st.caption(" | ".join(ds_meta_parts))
 
     questions = ds_detail.get("questions", [])
+    bucket_key = f"selected_relevant_chunks_{selected_ds_id}"
+    if bucket_key not in st.session_state:
+        st.session_state[bucket_key] = {}
+
     with st.expander(f"Dataset Questions ({len(questions)})", expanded=False):
         if not questions:
             st.info("This dataset has no questions yet.")
@@ -224,6 +274,13 @@ def render() -> None:
                     {
                         "question_id": q["question_id"],
                         "question_text": q["question_text"],
+                        "answerability": format_optional(q.get("answerability")),
+                        "question_type": format_optional(q.get("question_type")),
+                        "failure_category": format_optional(q.get("failure_category")),
+                        "expected_answer": format_optional(q.get("expected_answer")),
+                        "document_collection_id": format_optional(
+                            q.get("document_collection_id")
+                        ),
                         "relevant_chunk_ids": ", ".join(q.get("relevant_chunk_ids", [])),
                         "created_at": q["created_at"],
                     }
@@ -232,17 +289,94 @@ def render() -> None:
             )
             st.dataframe(q_df, use_container_width=True, hide_index=True)
 
-            q_by_id = {q["question_id"]: q["question_text"] for q in questions}
-            del_q_id = st.selectbox(
-                "Select question to delete",
+            q_by_id = {q["question_id"]: q for q in questions}
+            manage_q_id = st.selectbox(
+                "Select question to edit or delete",
                 options=[q["question_id"] for q in questions],
-                format_func=lambda qid: f"{q_by_id.get(qid, '')[:70]} ({qid})",
+                format_func=lambda qid: f"{q_by_id[qid]['question_text'][:70]} ({qid})",
             )
+            target_q = q_by_id[manage_q_id]
+
+            with st.form(f"edit_question_form_{selected_ds_id}_{manage_q_id}"):
+                st.markdown(f"**Edit Question `{manage_q_id}`**")
+                edit_text = st.text_input(
+                    "Question Text",
+                    value=target_q["question_text"],
+                )
+                edit_expected = st.text_area(
+                    "Expected Answer (optional)",
+                    value=target_q.get("expected_answer") or "",
+                    height=68,
+                )
+                e_col1, e_col2, e_col3 = st.columns(3)
+                cur_ans = target_q.get("answerability") or "answerable"
+                edit_ans = e_col1.selectbox(
+                    "Answerability",
+                    options=ANSWERABILITY_OPTIONS,
+                    index=ANSWERABILITY_OPTIONS.index(cur_ans)
+                    if cur_ans in ANSWERABILITY_OPTIONS
+                    else 0,
+                )
+                cur_fail = target_q.get("failure_category") or "none"
+                edit_fail = e_col2.selectbox(
+                    "Failure Category",
+                    options=FAILURE_CATEGORY_OPTIONS,
+                    index=FAILURE_CATEGORY_OPTIONS.index(cur_fail)
+                    if cur_fail in FAILURE_CATEGORY_OPTIONS
+                    else 0,
+                )
+                cur_qtype = target_q.get("question_type")
+                edit_qtype = e_col3.selectbox(
+                    "Question Type",
+                    options=QUESTION_TYPE_OPTIONS,
+                    format_func=_format_question_type,
+                    index=QUESTION_TYPE_OPTIONS.index(cur_qtype)
+                    if cur_qtype in QUESTION_TYPE_OPTIONS
+                    else 0,
+                )
+                edit_collection_id = st.text_input(
+                    "Document Collection ID (optional)",
+                    value=target_q.get("document_collection_id") or "",
+                )
+                chunk_action = st.radio(
+                    "Relevant Chunk IDs Update",
+                    options=[
+                        "Keep existing chunk IDs",
+                        "Replace with chunks currently checked in browser below",
+                        "Clear chunk IDs (for unanswerable questions)",
+                    ],
+                    horizontal=True,
+                )
+                save_edit = st.form_submit_button("Save Question Changes")
+
+            if save_edit:
+                upd_payload: dict[str, Any] = {
+                    "question_text": edit_text,
+                    "expected_answer": edit_expected.strip() or None,
+                    "answerability": edit_ans,
+                    "failure_category": edit_fail,
+                    "question_type": edit_qtype,
+                    "document_collection_id": edit_collection_id.strip() or None,
+                }
+                if chunk_action.startswith("Replace"):
+                    upd_payload["relevant_chunk_ids"] = list(
+                        st.session_state[bucket_key].keys()
+                    )
+                elif chunk_action.startswith("Clear"):
+                    upd_payload["relevant_chunk_ids"] = []
+                try:
+                    client.update_question(selected_ds_id, manage_q_id, upd_payload)
+                    clear_frontend_caches()
+                    st.success(f"Updated question `{manage_q_id}`.")
+                    st.rerun()
+                except BackendAPIError as exc:
+                    render_api_error(exc)
+
             if st.button("Delete Selected Question"):
                 try:
-                    client.delete_question(selected_ds_id, del_q_id)
+                    client.delete_question(selected_ds_id, manage_q_id)
                     clear_frontend_caches()
-                    st.success(f"Deleted question `{del_q_id}`.")
+                    st.success(f"Deleted question `{manage_q_id}`.")
                     st.rerun()
                 except BackendAPIError as exc:
                     render_api_error(exc)
@@ -251,9 +385,6 @@ def render() -> None:
 
     # --- 3. Add Labeled Question (Document/Chunk Browser) ---
     st.subheader("Add Labeled Question")
-    bucket_key = f"selected_relevant_chunks_{selected_ds_id}"
-    if bucket_key not in st.session_state:
-        st.session_state[bucket_key] = {}
 
     if not documents:
         st.info("Upload documents on the Documents page before labeling relevant chunks.")
@@ -303,12 +434,53 @@ def render() -> None:
             placeholder="Enter an evaluation question answered by the selected chunk(s)...",
             key="eval_new_question_text",
         )
+        expected_answer = st.text_area(
+            "Expected Answer (optional)",
+            placeholder="Reference answer for future Phase 15 answer-quality evaluation...",
+            height=68,
+            key="eval_new_expected_answer",
+        )
+        meta_c1, meta_c2, meta_c3 = st.columns(3)
+        answerability = meta_c1.selectbox(
+            "Answerability",
+            options=ANSWERABILITY_OPTIONS,
+            index=0,
+            key="eval_new_answerability",
+        )
+        failure_category = meta_c2.selectbox(
+            "Failure Category",
+            options=FAILURE_CATEGORY_OPTIONS,
+            index=0,
+            key="eval_new_failure_category",
+        )
+        question_type = meta_c3.selectbox(
+            "Question Type",
+            options=QUESTION_TYPE_OPTIONS,
+            format_func=_format_question_type,
+            index=0,
+            key="eval_new_question_type",
+        )
+        question_collection_id = st.text_input(
+            "Document Collection ID (optional)",
+            value=ds_detail.get("document_collection_id") or "",
+            placeholder="Optional collection label or specific document_id",
+            key="eval_new_collection_id",
+        )
+        st.caption(
+            "Note: `relevant_chunk_ids` is required for `answerable` / `partially_answerable` "
+            "questions and optional for `unanswerable` questions."
+        )
         if st.button("Add Question to Dataset"):
             try:
                 added = client.add_question(
                     dataset_id=selected_ds_id,
                     question_text=question_text,
                     relevant_chunk_ids=list(selected_bucket.keys()),
+                    expected_answer=expected_answer,
+                    answerability=answerability,
+                    failure_category=failure_category,
+                    question_type=question_type,
+                    document_collection_id=question_collection_id,
                 )
                 clear_frontend_caches()
                 st.success(f"Added question `{added['question_id']}` to `{selected_ds_id}`.")
@@ -321,11 +493,18 @@ def render() -> None:
 
     # --- 4. Run Evaluation Experiment ---
     st.subheader("Run Evaluation Experiment")
+    strategy_labels = {
+        "hybrid": "Weighted Hybrid (hybrid)",
+        "rrf": "RRF Hybrid (rrf)",
+        "vector": "Vector (vector)",
+        "bm25": "BM25 (bm25)",
+    }
     cfg_col1, cfg_col2, cfg_col3 = st.columns([2, 1, 1])
     with cfg_col1:
         strategy = st.selectbox(
             "Retrieval Strategy",
-            options=["hybrid", "vector", "bm25"],
+            options=["hybrid", "rrf", "vector", "bm25"],
+            format_func=lambda item: strategy_labels.get(item, item),
             key="eval_strategy",
         )
     with cfg_col2:
@@ -341,6 +520,7 @@ def render() -> None:
 
     dense_weight: float | None = None
     bm25_weight: float | None = None
+    rrf_constant: int | None = None
     if strategy == "hybrid":
         w_col1, w_col2 = st.columns(2)
         with w_col1:
@@ -365,6 +545,17 @@ def render() -> None:
                     key="eval_bm25_w",
                 )
             )
+    elif strategy == "rrf":
+        rrf_constant = int(
+            st.number_input(
+                "rrf_constant",
+                min_value=0,
+                max_value=1000,
+                value=60,
+                step=1,
+                key="eval_rrf_k",
+            )
+        )
 
     with st.expander("Advanced Experiment Options", expanded=False):
         override_initial = st.checkbox(
@@ -394,6 +585,7 @@ def render() -> None:
                 reranking_enabled=reranking_enabled,
                 dense_weight=dense_weight,
                 bm25_weight=bm25_weight,
+                rrf_constant=rrf_constant,
                 initial_top_k=initial_top_k,
             )
             clear_frontend_caches()

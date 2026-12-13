@@ -186,6 +186,7 @@ class RagApiClient:
         rerank: bool = False,
         dense_weight: float | None = None,
         bm25_weight: float | None = None,
+        rrf_constant: int | None = None,
         initial_top_k: int | None = None,
     ) -> dict[str, Any]:
         """Execute unified retrieval search (`POST /retrieval/search`)."""
@@ -200,6 +201,8 @@ class RagApiClient:
                 payload["dense_weight"] = dense_weight
             if bm25_weight is not None:
                 payload["bm25_weight"] = bm25_weight
+        if strategy == "rrf" and rrf_constant is not None:
+            payload["rrf_constant"] = rrf_constant
         if initial_top_k is not None:
             payload["initial_top_k"] = initial_top_k
         return self._request("POST", "/retrieval/search", json=payload)
@@ -213,6 +216,7 @@ class RagApiClient:
         rerank: bool = False,
         dense_weight: float | None = None,
         bm25_weight: float | None = None,
+        rrf_constant: int | None = None,
         initial_top_k: int | None = None,
         use_extractive_fallback: bool = True,
     ) -> dict[str, Any]:
@@ -229,6 +233,8 @@ class RagApiClient:
                 payload["dense_weight"] = dense_weight
             if bm25_weight is not None:
                 payload["bm25_weight"] = bm25_weight
+        if strategy == "rrf" and rrf_constant is not None:
+            payload["rrf_constant"] = rrf_constant
         if initial_top_k is not None:
             payload["initial_top_k"] = initial_top_k
         return self._request(
@@ -248,11 +254,14 @@ class RagApiClient:
         *,
         dataset_name: str,
         description: str | None = None,
+        document_collection_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a new evaluation dataset (`POST /datasets`)."""
         payload: dict[str, Any] = {"dataset_name": dataset_name}
         if description is not None and description.strip():
             payload["description"] = description.strip()
+        if document_collection_id is not None and document_collection_id.strip():
+            payload["document_collection_id"] = document_collection_id.strip()
         return self._request("POST", "/datasets", json=payload)
 
     def get_dataset(self, dataset_id: str) -> dict[str, Any]:
@@ -265,15 +274,42 @@ class RagApiClient:
         dataset_id: str,
         question_text: str,
         relevant_chunk_ids: list[str],
+        expected_answer: str | None = None,
+        answerability: str = "answerable",
+        failure_category: str = "none",
+        question_type: str | None = None,
+        document_collection_id: str | None = None,
     ) -> dict[str, Any]:
         """Add a labeled question to a dataset (`POST /datasets/{id}/questions`)."""
+        payload: dict[str, Any] = {
+            "question_text": question_text,
+            "relevant_chunk_ids": relevant_chunk_ids,
+            "answerability": answerability,
+            "failure_category": failure_category,
+        }
+        if expected_answer is not None and expected_answer.strip():
+            payload["expected_answer"] = expected_answer.strip()
+        if question_type is not None:
+            payload["question_type"] = question_type
+        if document_collection_id is not None and document_collection_id.strip():
+            payload["document_collection_id"] = document_collection_id.strip()
         return self._request(
             "POST",
             f"/datasets/{dataset_id}/questions",
-            json={
-                "question_text": question_text,
-                "relevant_chunk_ids": relevant_chunk_ids,
-            },
+            json=payload,
+        )
+
+    def update_question(
+        self,
+        dataset_id: str,
+        question_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Update an existing dataset question (`PUT /datasets/{id}/questions/{qid}`)."""
+        return self._request(
+            "PUT",
+            f"/datasets/{dataset_id}/questions/{question_id}",
+            json=payload,
         )
 
     def delete_question(self, dataset_id: str, question_id: str) -> dict[str, Any]:
@@ -290,6 +326,7 @@ class RagApiClient:
         reranking_enabled: bool = False,
         dense_weight: float | None = None,
         bm25_weight: float | None = None,
+        rrf_constant: int | None = None,
         initial_top_k: int | None = None,
     ) -> dict[str, Any]:
         """Run a retrieval evaluation experiment (`POST /experiments/run`)."""
@@ -304,6 +341,8 @@ class RagApiClient:
                 payload["dense_weight"] = dense_weight
             if bm25_weight is not None:
                 payload["bm25_weight"] = bm25_weight
+        if retrieval_strategy == "rrf" and rrf_constant is not None:
+            payload["rrf_constant"] = rrf_constant
         if initial_top_k is not None:
             payload["initial_top_k"] = initial_top_k
         return self._request(
