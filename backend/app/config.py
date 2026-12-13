@@ -32,6 +32,12 @@ def validate_hybrid_weights(dense_weight: float, bm25_weight: float) -> None:
         raise ValueError("dense_weight and bm25_weight must not both be zero.")
 
 
+def validate_rrf_constant(rrf_constant: int) -> None:
+    """Validate Reciprocal Rank Fusion constant k (must be > 0)."""
+    if rrf_constant <= 0:
+        raise ValueError(f"rrf_constant must be > 0, got {rrf_constant}.")
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and `.env`."""
 
@@ -68,6 +74,7 @@ class Settings(BaseSettings):
     final_top_k: int = 5
     dense_weight: float = 0.5
     bm25_weight: float = 0.5
+    rrf_constant: int = 60
     reranking_enabled: bool = False
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
@@ -99,6 +106,7 @@ class Settings(BaseSettings):
         if self.final_top_k <= 0:
             raise ValueError("FINAL_TOP_K must be greater than 0.")
         validate_hybrid_weights(self.dense_weight, self.bm25_weight)
+        validate_rrf_constant(self.rrf_constant)
         if self.ollama_timeout_seconds <= 0:
             raise ValueError("OLLAMA_TIMEOUT_SECONDS must be greater than 0.")
         return self

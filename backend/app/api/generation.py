@@ -34,6 +34,7 @@ def generate_answer(
             strategy=payload.strategy,
             dense_weight=payload.dense_weight,
             bm25_weight=payload.bm25_weight,
+            rrf_constant=payload.rrf_constant,
             rerank=payload.rerank,
             initial_top_k=payload.initial_top_k,
             use_extractive_fallback=payload.use_extractive_fallback,

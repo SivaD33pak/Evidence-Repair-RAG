@@ -166,6 +166,7 @@ def test_default_settings_contain_required_keys() -> None:
     assert current.reranker_model
     assert current.dense_weight == 0.5
     assert current.bm25_weight == 0.5
+    assert current.rrf_constant == 60
 
 
 @pytest.mark.parametrize(
@@ -201,6 +202,13 @@ def test_invalid_hybrid_weight_settings_raise_validation_error(
     """Invalid default hybrid weights must fail validation at startup."""
     with pytest.raises(ValidationError):
         Settings(dense_weight=dense_weight, bm25_weight=bm25_weight)
+
+
+@pytest.mark.parametrize("bad_rrf_constant", [0, -1, -60])
+def test_invalid_rrf_constant_setting_raises_validation_error(bad_rrf_constant: int) -> None:
+    """Non-positive RRF_CONSTANT must fail validation at startup."""
+    with pytest.raises(ValidationError):
+        Settings(rrf_constant=bad_rrf_constant)
 
 
 def test_upload_list_chunks_vector_search_and_delete_txt(api_client: TestClient) -> None:
@@ -1091,4 +1099,131 @@ def test_run_experiments_across_strategies_rerank_and_persistence(
     assert fetched.status_code == 200
     assert fetched.json()["experiment_id"] == hyb_body["experiment_id"]
     assert len(fetched.json()["question_results"]) == 2
+
+
+def test_rrf_search_rerank_and_generation_endpoints(api_client: TestClient) -> None:
+    """POST /retrieval/search, /rerank, and /generation/answer must support strategy='rrf'."""
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "Placement eligibility requires a minimum 7.0 CGPA.",
+            "Library borrowing rules allow five books per student.",
+        ]
+    )
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("campus_guide.pdf", pdf_bytes, "application/pdf")},
+        ).status_code
+        == 201
+    )
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("notes.txt", b"Campus library opens at 8 AM.", "text/plain")},
+        ).status_code
+        == 201
+    )
+
+    # 1. Invalid rrf_constant must fail with 422
+    assert (
+        api_client.post(
+            "/retrieval/search",
+            json={"query": "placement CGPA", "strategy": "rrf", "rrf_constant": 0},
+        ).status_code
+        == 422
+    )
+
+    # 2. Existing weighted hybrid stays unchanged and reports rrf_constant=None
+    weighted_resp = api_client.post(
+        "/retrieval/search",
+        json={"query": "placement CGPA", "strategy": "hybrid", "top_k": 2, "rerank": False},
+    )
+    assert weighted_resp.status_code == 200
+    weighted_body = weighted_resp.json()
+    assert weighted_body["rrf_constant"] is None
+    assert weighted_body["results"][0]["score_type"] == "hybrid_weighted_sum"
+    assert weighted_body["results"][0]["weighted_hybrid_score"] is not None
+
+    # 3. RRF search without reranking
+    rrf_resp = api_client.post(
+        "/retrieval/search",
+        json={
+            "query": "placement CGPA",
+            "strategy": "rrf",
+            "top_k": 2,
+            "rrf_constant": 25,
+            "rerank": False,
+        },
+    )
+    assert rrf_resp.status_code == 200
+    rrf_body = rrf_resp.json()
+    assert rrf_body["strategy"] == "rrf"
+    assert rrf_body["rrf_constant"] == 25
+    assert rrf_body["dense_weight"] is None
+    assert rrf_body["bm25_weight"] is None
+    assert rrf_body["reranked"] is False
+    assert rrf_body["results"][0]["score_type"] == "rrf"
+    assert rrf_body["results"][0]["retrieval_strategy"] == "rrf"
+    assert rrf_body["results"][0]["rrf_score"] == rrf_body["results"][0]["score"]
+    assert rrf_body["results"][0]["final_rank"] == 1
+    assert rrf_body["results"][0]["vector_rank"] is not None
+    assert rrf_body["results"][0]["bm25_rank"] is not None
+
+    # 4. RRF followed by Cross-Encoder reranking via /retrieval/search and /retrieval/rerank
+    rrf_rerank_resp = api_client.post(
+        "/retrieval/search",
+        json={"query": "placement CGPA", "strategy": "rrf", "top_k": 2, "rerank": True},
+    )
+    assert rrf_rerank_resp.status_code == 200
+    rr_body = rrf_rerank_resp.json()
+    assert rr_body["rrf_constant"] == 60
+    assert rr_body["reranked"] is True
+    assert rr_body["reranker_model"] == "api-test-reranker"
+    assert "Library borrowing rules" in rr_body["results"][0]["text"]
+    assert rr_body["results"][0]["original_score_type"] == "rrf"
+    assert rr_body["results"][0]["rrf_score"] == rr_body["results"][0]["original_score"]
+    assert rr_body["results"][0]["final_rank"] == 1
+
+    rerank_endpoint_resp = api_client.post(
+        "/retrieval/rerank",
+        json={"query": "placement CGPA", "strategy": "rrf", "top_k": 2, "rrf_constant": 30},
+    )
+    assert rerank_endpoint_resp.status_code == 200
+    assert rerank_endpoint_resp.json()["rrf_constant"] == 30
+    assert rerank_endpoint_resp.json()["results"][0]["original_score_type"] == "rrf"
+
+    # 5. Grounded generation works with strategy="rrf"
+    def _mock_ollama(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"model": "llama3.2", "message": {"role": "assistant", "content": "7.0 CGPA."}},
+        )
+
+    def _override_gen() -> GenerationService:
+        retrieval_svc = get_retrieval_service(
+            embedding_service=app.dependency_overrides[get_embedding_service](),
+            vector_store=app.dependency_overrides[get_vector_store](),
+            bm25_service=app.dependency_overrides[get_bm25_service](),
+            reranking_service=app.dependency_overrides[get_reranking_service](),
+        )
+        return GenerationService(
+            retrieval_service=retrieval_svc,
+            http_client=httpx.Client(transport=httpx.MockTransport(_mock_ollama)),
+        )
+
+    app.dependency_overrides[get_generation_service] = _override_gen
+    gen_resp = api_client.post(
+        "/generation/answer",
+        json={
+            "query": "What is the placement CGPA?",
+            "strategy": "rrf",
+            "rrf_constant": 40,
+            "top_k": 2,
+            "rerank": False,
+        },
+    )
+    assert gen_resp.status_code == 200
+    gen_body = gen_resp.json()
+    assert gen_body["answer"] == "7.0 CGPA."
+    assert gen_body["retrieval_results"][0]["score_type"] == "rrf"
 

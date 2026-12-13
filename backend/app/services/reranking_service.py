@@ -176,6 +176,7 @@ class RerankingService:
                 candidate.model_copy(
                     update={
                         "rank": final_rank,
+                        "final_rank": final_rank,
                         "score": rerank_score,
                         "score_type": "cross_encoder_logit",
                         "original_rank": orig_rank,

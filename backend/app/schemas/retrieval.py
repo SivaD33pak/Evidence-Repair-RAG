@@ -34,6 +34,13 @@ class RetrievalResult(BaseModel):
     bm25_score: float | None = None
     normalized_dense_score: float | None = None
     normalized_bm25_score: float | None = None
+    vector_rank: int | None = Field(default=None, ge=1)
+    bm25_rank: int | None = Field(default=None, ge=1)
+    vector_score: float | None = None
+    weighted_hybrid_score: float | None = None
+    rrf_score: float | None = None
+    final_rank: int | None = Field(default=None, ge=1)
+    retrieval_strategy: str | None = None
 
 
 class VectorSearchRequest(BaseModel):
@@ -67,6 +74,7 @@ class SearchRequest(BaseModel):
     initial_top_k: int | None = Field(default=None, gt=0)
     dense_weight: float | None = Field(default=None, ge=0.0)
     bm25_weight: float | None = Field(default=None, ge=0.0)
+    rrf_constant: int | None = Field(default=None, gt=0)
     rerank: bool | None = None
 
     @field_validator("query")
@@ -92,6 +100,7 @@ class SearchResponse(BaseModel):
     initial_top_k: int | None = None
     dense_weight: float | None = None
     bm25_weight: float | None = None
+    rrf_constant: int | None = None
     reranked: bool
     reranker_model: str | None = None
     results: list[RetrievalResult]
@@ -106,6 +115,7 @@ class RerankRequest(BaseModel):
     strategy: str = "vector"
     dense_weight: float | None = Field(default=None, ge=0.0)
     bm25_weight: float | None = Field(default=None, ge=0.0)
+    rrf_constant: int | None = Field(default=None, gt=0)
     rerank: bool = True
     candidates: list[RetrievalResult] | None = None
 
@@ -128,6 +138,7 @@ class RerankResponse(BaseModel):
 
     query: str
     strategy: str = "vector"
+    rrf_constant: int | None = None
     reranked: bool
     reranker_model: str | None = None
     initial_top_k: int

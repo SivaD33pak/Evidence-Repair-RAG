@@ -25,6 +25,7 @@ class GenerationRequest(BaseModel):
     strategy: str = "vector"
     dense_weight: float | None = Field(default=None, ge=0.0)
     bm25_weight: float | None = Field(default=None, ge=0.0)
+    rrf_constant: int | None = Field(default=None, gt=0)
     rerank: bool | None = None
     initial_top_k: int | None = Field(default=None, gt=0)
     use_extractive_fallback: bool = True

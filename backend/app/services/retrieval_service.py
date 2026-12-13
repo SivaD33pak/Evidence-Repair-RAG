@@ -1,8 +1,10 @@
 """Common retrieval interface and vector, BM25, and weighted hybrid implementations."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
-from backend.app.config import get_settings, validate_hybrid_weights
+from backend.app.config import get_settings, validate_hybrid_weights, validate_rrf_constant
 from backend.app.schemas.retrieval import RetrievalResult
 from backend.app.services.bm25_service import BM25Service
 from backend.app.services.embedding_service import EmbeddingService
@@ -47,6 +49,131 @@ def min_max_normalize(scores_by_id: dict[str, float]) -> dict[str, float]:
 
     constant_value = 1.0 if max_score > 0.0 else 0.0
     return {chunk_id: constant_value for chunk_id in scores_by_id}
+
+
+def _extract_dense_similarity(item: RetrievalResult) -> float:
+    """Ensure dense score represents higher-is-better similarity."""
+    return 1.0 - float(item.score) if item.score_type == "cosine_distance" else float(item.score)
+
+
+@dataclass
+class _RRFAccumulator:
+    """Tracks per-chunk rank contributions and metadata during Reciprocal Rank Fusion."""
+
+    base_item: RetrievalResult
+    rrf_score: float = 0.0
+    min_source_rank: int = 0
+    vector_rank: int | None = None
+    bm25_rank: int | None = None
+    vector_score: float | None = None
+    bm25_score: float | None = None
+
+
+def _infer_source_kind(source_name: str | None, item: RetrievalResult) -> str | None:
+    """Identify whether a result item originated from vector or bm25 retrieval."""
+    if source_name is not None:
+        normalized = source_name.strip().lower()
+        if normalized in ("vector", "dense"):
+            return "vector"
+        if normalized == "bm25":
+            return "bm25"
+
+    if item.retrieval_strategy in ("vector", "bm25"):
+        return item.retrieval_strategy
+    if item.score_type in ("cosine_similarity", "cosine_distance"):
+        return "vector"
+    if item.score_type == "bm25":
+        return "bm25"
+    return None
+
+
+def reciprocal_rank_fusion(
+    retrieval_results: (
+        Mapping[str, Sequence[RetrievalResult]] | Sequence[Sequence[RetrievalResult]]
+    ),
+    rrf_constant: int = 60,
+) -> list[RetrievalResult]:
+    """Fuse ranked retrieval lists using Reciprocal Rank Fusion (RRF).
+
+    Computes ``RRF_score(doc) = sum(1 / (rrf_constant + rank))`` across each list
+    in which a chunk appears, deduplicates by ``chunk_id``, and preserves source
+    metadata plus original ``vector_rank``, ``bm25_rank``, ``vector_score``, and
+    ``bm25_score`` values. RRF scores are rank-based fusion values (``score_type='rrf'``),
+    not probabilities.
+    """
+    validate_rrf_constant(rrf_constant)
+
+    named_lists: list[tuple[str | None, Sequence[RetrievalResult]]]
+    if isinstance(retrieval_results, Mapping):
+        named_lists = list(retrieval_results.items())
+    else:
+        named_lists = [(None, result_list) for result_list in retrieval_results]
+
+    accumulators: dict[str, _RRFAccumulator] = {}
+    for source_name, result_list in named_lists:
+        seen_in_list: set[str] = set()
+        for item in result_list:
+            if item.chunk_id in seen_in_list:
+                continue
+            seen_in_list.add(item.chunk_id)
+
+            rank_val = int(item.rank)
+            if rank_val <= 0:
+                raise ValueError(f"Retrieval rank must be >= 1, got {rank_val}.")
+
+            acc = accumulators.get(item.chunk_id)
+            if acc is None:
+                acc = _RRFAccumulator(base_item=item, min_source_rank=rank_val)
+                accumulators[item.chunk_id] = acc
+            else:
+                acc.min_source_rank = min(acc.min_source_rank, rank_val)
+
+            acc.rrf_score += 1.0 / float(rrf_constant + rank_val)
+
+            source_kind = _infer_source_kind(source_name, item)
+            if source_kind == "vector" and acc.vector_rank is None:
+                acc.vector_rank = rank_val
+                acc.vector_score = _extract_dense_similarity(item)
+            elif source_kind == "bm25" and acc.bm25_rank is None:
+                acc.bm25_rank = rank_val
+                acc.bm25_score = float(item.score)
+
+    if not accumulators:
+        return []
+
+    ordered = sorted(
+        accumulators.values(),
+        key=lambda entry: (-entry.rrf_score, entry.min_source_rank, entry.base_item.chunk_id),
+    )
+
+    fused: list[RetrievalResult] = []
+    for final_rank, acc in enumerate(ordered, start=1):
+        fused.append(
+            acc.base_item.model_copy(
+                update={
+                    "rank": final_rank,
+                    "final_rank": final_rank,
+                    "score": acc.rrf_score,
+                    "score_type": "rrf",
+                    "retrieval_strategy": "rrf",
+                    "rrf_score": acc.rrf_score,
+                    "vector_rank": acc.vector_rank,
+                    "bm25_rank": acc.bm25_rank,
+                    "vector_score": acc.vector_score,
+                    "bm25_score": acc.bm25_score,
+                    "weighted_hybrid_score": None,
+                    "dense_score": None,
+                    "normalized_dense_score": None,
+                    "normalized_bm25_score": None,
+                    "original_rank": None,
+                    "original_score": None,
+                    "original_score_type": None,
+                    "reranker_score": None,
+                    "reranked": False,
+                }
+            )
+        )
+    return fused
 
 
 class VectorRetriever(BaseRetriever):
@@ -171,17 +298,18 @@ class HybridRetriever(BaseRetriever):
         candidates_by_id: dict[str, RetrievalResult] = {}
         dense_raw_scores: dict[str, float] = {}
         bm25_raw_scores: dict[str, float] = {}
+        dense_ranks: dict[str, int] = {}
+        bm25_ranks: dict[str, int] = {}
 
         for item in dense_results:
             candidates_by_id.setdefault(item.chunk_id, item)
-            similarity = (
-                1.0 - item.score if item.score_type == "cosine_distance" else item.score
-            )
-            dense_raw_scores[item.chunk_id] = float(similarity)
+            dense_raw_scores[item.chunk_id] = _extract_dense_similarity(item)
+            dense_ranks.setdefault(item.chunk_id, int(item.rank))
 
         for item in bm25_results:
             candidates_by_id.setdefault(item.chunk_id, item)
             bm25_raw_scores[item.chunk_id] = float(item.score)
+            bm25_ranks.setdefault(item.chunk_id, int(item.rank))
 
         dense_normalized = min_max_normalize(dense_raw_scores)
         bm25_normalized = min_max_normalize(bm25_raw_scores)
@@ -191,15 +319,22 @@ class HybridRetriever(BaseRetriever):
             norm_dense = dense_normalized.get(chunk_id, 0.0)
             norm_bm25 = bm25_normalized.get(chunk_id, 0.0)
             hybrid_score = (resolved_dense_w * norm_dense) + (resolved_bm25_w * norm_bm25)
+            raw_dense = dense_raw_scores.get(chunk_id)
 
             fused_result = base_item.model_copy(
                 update={
                     "score": hybrid_score,
                     "score_type": "hybrid_weighted_sum",
-                    "dense_score": dense_raw_scores.get(chunk_id),
+                    "retrieval_strategy": "hybrid",
+                    "weighted_hybrid_score": hybrid_score,
+                    "dense_score": raw_dense,
+                    "vector_score": raw_dense,
                     "bm25_score": bm25_raw_scores.get(chunk_id),
+                    "vector_rank": dense_ranks.get(chunk_id),
+                    "bm25_rank": bm25_ranks.get(chunk_id),
                     "normalized_dense_score": norm_dense,
                     "normalized_bm25_score": norm_bm25,
+                    "rrf_score": None,
                     "original_rank": None,
                     "original_score": None,
                     "original_score_type": None,
@@ -212,9 +347,73 @@ class HybridRetriever(BaseRetriever):
         fused_items.sort(key=lambda entry: (-entry[0], -entry[1], -entry[2], entry[3]))
 
         return [
-            entry[4].model_copy(update={"rank": rank_idx})
+            entry[4].model_copy(update={"rank": rank_idx, "final_rank": rank_idx})
             for rank_idx, entry in enumerate(fused_items[:top_k], start=1)
         ]
+
+
+class RRFHybridRetriever(BaseRetriever):
+    """Reciprocal Rank Fusion retriever combining vector and BM25 rankings."""
+
+    def __init__(
+        self,
+        vector_retriever: BaseRetriever,
+        bm25_retriever: BaseRetriever,
+        default_rrf_constant: int | None = None,
+        candidate_pool_k: int | None = None,
+    ) -> None:
+        settings = get_settings()
+        resolved_rrf_k = (
+            settings.rrf_constant if default_rrf_constant is None else default_rrf_constant
+        )
+        validate_rrf_constant(resolved_rrf_k)
+
+        resolved_pool = (
+            settings.initial_retrieval_top_k if candidate_pool_k is None else candidate_pool_k
+        )
+        if resolved_pool <= 0:
+            raise ValueError(f"candidate_pool_k must be > 0, got {resolved_pool}.")
+
+        self.vector_retriever = vector_retriever
+        self.bm25_retriever = bm25_retriever
+        self.default_rrf_constant = resolved_rrf_k
+        self.candidate_pool_k = resolved_pool
+
+    @property
+    def strategy_name(self) -> str:
+        """Return strategy name 'rrf'."""
+        return "rrf"
+
+    def retrieve(
+        self,
+        query: str,
+        top_k: int,
+        rrf_constant: int | None = None,
+        candidate_pool_k: int | None = None,
+    ) -> list[RetrievalResult]:
+        """Retrieve vector and BM25 rankings and fuse them with Reciprocal Rank Fusion."""
+        clean_query = query.strip() if query else ""
+        if not clean_query:
+            raise ValueError("Query must not be empty.")
+        if top_k <= 0:
+            raise ValueError(f"top_k must be > 0, got {top_k}.")
+
+        resolved_rrf_k = self.default_rrf_constant if rrf_constant is None else rrf_constant
+        validate_rrf_constant(resolved_rrf_k)
+
+        base_pool = self.candidate_pool_k if candidate_pool_k is None else candidate_pool_k
+        if base_pool <= 0:
+            raise ValueError(f"candidate_pool_k must be > 0, got {base_pool}.")
+        pool_k = max(top_k, base_pool)
+
+        dense_results = self.vector_retriever.retrieve(query=clean_query, top_k=pool_k)
+        bm25_results = self.bm25_retriever.retrieve(query=clean_query, top_k=pool_k)
+
+        fused = reciprocal_rank_fusion(
+            {"vector": dense_results, "bm25": bm25_results},
+            rrf_constant=resolved_rrf_k,
+        )
+        return fused[:top_k]
 
 
 class RetrievalService:
@@ -266,9 +465,10 @@ class RetrievalService:
         top_k: int,
         dense_weight: float | None,
         bm25_weight: float | None,
+        rrf_constant: int | None,
         candidate_pool_k: int | None,
     ) -> list[RetrievalResult]:
-        """Execute a registered retriever, forwarding hybrid parameters when applicable."""
+        """Execute a registered retriever, forwarding hybrid/RRF parameters when applicable."""
         retriever = self._retrievers[strategy]
         if isinstance(retriever, HybridRetriever):
             return retriever.retrieve(
@@ -276,6 +476,13 @@ class RetrievalService:
                 top_k=top_k,
                 dense_weight=dense_weight,
                 bm25_weight=bm25_weight,
+                candidate_pool_k=candidate_pool_k,
+            )
+        if isinstance(retriever, RRFHybridRetriever):
+            return retriever.retrieve(
+                query=query,
+                top_k=top_k,
+                rrf_constant=rrf_constant,
                 candidate_pool_k=candidate_pool_k,
             )
         return retriever.retrieve(query=query, top_k=top_k)
@@ -289,6 +496,7 @@ class RetrievalService:
         initial_top_k: int | None = None,
         dense_weight: float | None = None,
         bm25_weight: float | None = None,
+        rrf_constant: int | None = None,
     ) -> list[RetrievalResult]:
         """Run retrieval using the requested strategy with optional Cross-Encoder reranking."""
         if strategy not in self._retrievers:
@@ -303,6 +511,8 @@ class RetrievalService:
                 settings.dense_weight if dense_weight is None else dense_weight,
                 settings.bm25_weight if bm25_weight is None else bm25_weight,
             )
+        if rrf_constant is not None:
+            validate_rrf_constant(rrf_constant)
 
         use_rerank = settings.reranking_enabled if rerank is None else rerank
 
@@ -318,6 +528,7 @@ class RetrievalService:
                 top_k=resolved_top_k,
                 dense_weight=dense_weight,
                 bm25_weight=bm25_weight,
+                rrf_constant=rrf_constant,
                 candidate_pool_k=initial_top_k,
             )
 
@@ -347,6 +558,7 @@ class RetrievalService:
             top_k=candidate_top_k,
             dense_weight=dense_weight,
             bm25_weight=bm25_weight,
+            rrf_constant=rrf_constant,
             candidate_pool_k=candidate_top_k,
         )
         return self._reranking_service.rerank(

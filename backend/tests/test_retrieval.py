@@ -15,8 +15,10 @@ from backend.app.services.retrieval_service import (
     HybridRetriever,
     InvalidStrategyError,
     RetrievalService,
+    RRFHybridRetriever,
     VectorRetriever,
     min_max_normalize,
+    reciprocal_rank_fusion,
 )
 from backend.app.services.vector_store import VectorStore
 
@@ -443,15 +445,21 @@ def test_retrieval_service_reranks_across_vector_bm25_and_hybrid(tmp_path: Path)
     vector_ret = VectorRetriever(embedding_service=embedder, vector_store=store)
     bm25_ret = BM25Retriever(bm25_service=bm25)
     hybrid_ret = HybridRetriever(vector_retriever=vector_ret, bm25_retriever=bm25_ret)
+    rrf_ret = RRFHybridRetriever(vector_retriever=vector_ret, bm25_retriever=bm25_ret)
     reranker = RerankingService(model_name="const-reranker", model=_ConstantRerankerModel())
 
     service = RetrievalService(
-        retrievers={"vector": vector_ret, "bm25": bm25_ret, "hybrid": hybrid_ret},
+        retrievers={
+            "vector": vector_ret,
+            "bm25": bm25_ret,
+            "hybrid": hybrid_ret,
+            "rrf": rrf_ret,
+        },
         reranking_service=reranker,
     )
-    assert service.supported_strategies == ["bm25", "hybrid", "vector"]
+    assert service.supported_strategies == ["bm25", "hybrid", "rrf", "vector"]
 
-    for strategy in ("vector", "bm25", "hybrid"):
+    for strategy in ("vector", "bm25", "hybrid", "rrf"):
         reranked = service.search(
             "placement",
             strategy=strategy,
@@ -463,8 +471,175 @@ def test_retrieval_service_reranks_across_vector_bm25_and_hybrid(tmp_path: Path)
         assert reranked[0].chunk_id == "c_lib"
         assert reranked[0].reranked is True
         assert reranked[0].reranker_score == 5.0
+        assert reranked[0].final_rank == 1
         assert reranked[0].original_rank is not None
         assert reranked[0].original_score is not None
         if strategy == "hybrid":
             assert reranked[0].normalized_dense_score is not None
             assert reranked[0].normalized_bm25_score is not None
+            assert reranked[0].weighted_hybrid_score is not None
+        if strategy == "rrf":
+            assert reranked[0].original_score_type == "rrf"
+            assert reranked[0].rrf_score == pytest.approx(reranked[0].original_score)
+            assert reranked[0].vector_rank is not None
+            assert reranked[0].bm25_rank is not None
+
+
+def test_reciprocal_rank_fusion_math_dedup_missing_and_validation() -> None:
+    """RRF must compute 1/(k+rank), deduplicate, handle missing/empty lists, and validate k."""
+    assert reciprocal_rank_fusion({"vector": [], "bm25": []}, rrf_constant=60) == []
+    assert reciprocal_rank_fusion([[], []], rrf_constant=60) == []
+
+    with pytest.raises(ValueError, match="rrf_constant"):
+        reciprocal_rank_fusion({"vector": []}, rrf_constant=0)
+    with pytest.raises(ValueError, match="rrf_constant"):
+        reciprocal_rank_fusion({"vector": []}, rrf_constant=-10)
+
+    vector_list = [
+        RetrievalResult(
+            chunk_id="c1",
+            document_id="d1",
+            document_name="policy.pdf",
+            chunk_index=0,
+            page_number=1,
+            text="Placement policy overview.",
+            rank=1,
+            score=0.92,
+            score_type="cosine_similarity",
+        ),
+        RetrievalResult(
+            chunk_id="c2",
+            document_id="d1",
+            document_name="policy.pdf",
+            chunk_index=1,
+            page_number=2,
+            text="Minimum 7.0 CGPA requirement.",
+            rank=2,
+            score=0.75,
+            score_type="cosine_similarity",
+        ),
+        # Duplicate inside the same list must be ignored rather than double-counted.
+        RetrievalResult(
+            chunk_id="c1",
+            document_id="d1",
+            document_name="policy.pdf",
+            chunk_index=0,
+            page_number=1,
+            text="Placement policy overview.",
+            rank=3,
+            score=0.50,
+            score_type="cosine_similarity",
+        ),
+    ]
+    bm25_list = [
+        RetrievalResult(
+            chunk_id="c2",
+            document_id="d1",
+            document_name="policy.pdf",
+            chunk_index=1,
+            page_number=2,
+            text="Minimum 7.0 CGPA requirement.",
+            rank=1,
+            score=5.4,
+            score_type="bm25",
+        ),
+        RetrievalResult(
+            chunk_id="c3",
+            document_id="d2",
+            document_name="notes.txt",
+            chunk_index=0,
+            page_number=None,
+            text="Backlog verification notes.",
+            rank=2,
+            score=3.1,
+            score_type="bm25",
+        ),
+    ]
+
+    # With k=60:
+    # c2 = 1/(60+2) + 1/(60+1) = 1/62 + 1/61
+    # c1 = 1/(60+1) (only in vector)
+    # c3 = 1/(60+2) (only in bm25)
+    fused = reciprocal_rank_fusion({"vector": vector_list, "bm25": bm25_list}, rrf_constant=60)
+    assert [item.chunk_id for item in fused] == ["c2", "c1", "c3"]
+    assert [item.rank for item in fused] == [1, 2, 3]
+    assert [item.final_rank for item in fused] == [1, 2, 3]
+    assert all(item.score_type == "rrf" for item in fused)
+    assert all(item.retrieval_strategy == "rrf" for item in fused)
+
+    c2, c1, c3 = fused
+    assert c2.rrf_score == pytest.approx((1.0 / 62.0) + (1.0 / 61.0))
+    assert c2.score == pytest.approx(c2.rrf_score)
+    assert c2.vector_rank == 2
+    assert c2.bm25_rank == 1
+    assert c2.vector_score == pytest.approx(0.75)
+    assert c2.bm25_score == pytest.approx(5.4)
+    assert c2.page_number == 2
+
+    assert c1.rrf_score == pytest.approx(1.0 / 61.0)
+    assert c1.vector_rank == 1
+    assert c1.bm25_rank is None
+    assert c1.vector_score == pytest.approx(0.92)
+    assert c1.bm25_score is None
+
+    assert c3.rrf_score == pytest.approx(1.0 / 62.0)
+    assert c3.vector_rank is None
+    assert c3.bm25_rank == 2
+    assert c3.vector_score is None
+    assert c3.bm25_score == pytest.approx(3.1)
+    assert c3.document_name == "notes.txt"
+    assert c3.page_number is None
+
+    # Configurable rrf_constant=10 changes scores accurately and sequence input also works.
+    fused_k10 = reciprocal_rank_fusion([vector_list, bm25_list], rrf_constant=10)
+    assert fused_k10[0].chunk_id == "c2"
+    assert fused_k10[0].rrf_score == pytest.approx((1.0 / 12.0) + (1.0 / 11.0))
+    assert fused_k10[0].vector_rank == 2
+    assert fused_k10[0].bm25_rank == 1
+
+
+def test_rrf_hybrid_retriever_preserves_metadata_and_validates_constant() -> None:
+    """RRFHybridRetriever must retrieve pools, validate rrf_constant, and slice top_k."""
+    vec_res = [
+        RetrievalResult(
+            chunk_id="a",
+            document_id="doc_a",
+            document_name="a.txt",
+            chunk_index=0,
+            page_number=None,
+            text="Alpha text.",
+            rank=1,
+            score=0.8,
+            score_type="cosine_similarity",
+        )
+    ]
+    bm25_res = [
+        RetrievalResult(
+            chunk_id="b",
+            document_id="doc_b",
+            document_name="b.pdf",
+            chunk_index=1,
+            page_number=4,
+            text="Beta text.",
+            rank=1,
+            score=3.2,
+            score_type="bm25",
+        )
+    ]
+    retriever = RRFHybridRetriever(
+        vector_retriever=_StaticRetriever("vector", vec_res),
+        bm25_retriever=_StaticRetriever("bm25", bm25_res),
+        default_rrf_constant=60,
+        candidate_pool_k=5,
+    )
+    assert retriever.strategy_name == "rrf"
+
+    top_one = retriever.retrieve("alpha beta", top_k=1)
+    assert len(top_one) == 1
+    assert top_one[0].chunk_id == "a"
+    assert top_one[0].score_type == "rrf"
+
+    with pytest.raises(ValueError, match="rrf_constant"):
+        retriever.retrieve("alpha", top_k=2, rrf_constant=0)
+    with pytest.raises(ValueError, match="Query must not be empty"):
+        retriever.retrieve("   ", top_k=2)

@@ -15,6 +15,7 @@ from backend.app.services.retrieval_service import (
     BM25Retriever,
     HybridRetriever,
     RetrievalService,
+    RRFHybridRetriever,
     VectorRetriever,
 )
 from backend.app.services.vector_store import VectorStore
@@ -100,11 +101,16 @@ def get_retrieval_service(
         vector_retriever=vector_retriever,
         bm25_retriever=bm25_retriever,
     )
+    rrf_retriever = RRFHybridRetriever(
+        vector_retriever=vector_retriever,
+        bm25_retriever=bm25_retriever,
+    )
     return RetrievalService(
         retrievers={
             "vector": vector_retriever,
             "bm25": bm25_retriever,
             "hybrid": hybrid_retriever,
+            "rrf": rrf_retriever,
         },
         reranking_service=reranking_service,
     )

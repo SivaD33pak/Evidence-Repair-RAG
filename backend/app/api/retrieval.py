@@ -67,6 +67,7 @@ def unified_search(
     resolved_top_k = payload.top_k if payload.top_k is not None else default_k
 
     is_hybrid = payload.strategy == "hybrid"
+    is_rrf = payload.strategy == "rrf"
     resolved_dense_w = (
         (payload.dense_weight if payload.dense_weight is not None else settings.dense_weight)
         if is_hybrid
@@ -77,8 +78,13 @@ def unified_search(
         if is_hybrid
         else None
     )
+    resolved_rrf_k = (
+        (payload.rrf_constant if payload.rrf_constant is not None else settings.rrf_constant)
+        if is_rrf
+        else None
+    )
     resolved_initial_k: int | None = None
-    if use_rerank or is_hybrid:
+    if use_rerank or is_hybrid or is_rrf:
         resolved_initial_k = (
             payload.initial_top_k
             if payload.initial_top_k is not None
@@ -94,6 +100,7 @@ def unified_search(
             initial_top_k=payload.initial_top_k,
             dense_weight=payload.dense_weight,
             bm25_weight=payload.bm25_weight,
+            rrf_constant=payload.rrf_constant,
         )
     except (InvalidStrategyError, ValueError) as exc:
         raise HTTPException(
@@ -116,6 +123,7 @@ def unified_search(
         initial_top_k=resolved_initial_k,
         dense_weight=resolved_dense_w,
         bm25_weight=resolved_bm25_w,
+        rrf_constant=resolved_rrf_k,
         reranked=use_rerank,
         reranker_model=retrieval_service.reranker_model_name if use_rerank else None,
         results=results,
@@ -157,6 +165,7 @@ def rerank_search(
                 initial_top_k=initial_top_k if payload.rerank else None,
                 dense_weight=payload.dense_weight,
                 bm25_weight=payload.bm25_weight,
+                rrf_constant=payload.rrf_constant,
             )
     except (InvalidStrategyError, ValueError) as exc:
         raise HTTPException(
@@ -170,9 +179,16 @@ def rerank_search(
             detail=str(exc),
         ) from exc
 
+    resolved_rrf_k = (
+        (payload.rrf_constant if payload.rrf_constant is not None else settings.rrf_constant)
+        if payload.candidates is None and payload.strategy == "rrf"
+        else None
+    )
+
     return RerankResponse(
         query=payload.query,
         strategy=payload.strategy,
+        rrf_constant=resolved_rrf_k,
         reranked=payload.rerank,
         reranker_model=retrieval_service.reranker_model_name if payload.rerank else None,
         initial_top_k=resolved_initial_k,
