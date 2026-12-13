@@ -4,7 +4,7 @@ import sqlite3
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -43,11 +43,57 @@ engine = _build_engine()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
+_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
+    "datasets": [
+        ("document_collection_id", "VARCHAR(64)"),
+    ],
+    "questions": [
+        ("expected_answer", "TEXT"),
+        ("answerability", "VARCHAR(32) NOT NULL DEFAULT 'answerable'"),
+        ("failure_category", "VARCHAR(64) NOT NULL DEFAULT 'none'"),
+        ("question_type", "VARCHAR(32)"),
+        ("document_collection_id", "VARCHAR(64)"),
+    ],
+    "experiments": [
+        ("rrf_constant", "INTEGER"),
+    ],
+    "experiment_results": [
+        ("expected_answer", "TEXT"),
+        ("answerability", "VARCHAR(32)"),
+        ("failure_category", "VARCHAR(64)"),
+        ("question_type", "VARCHAR(32)"),
+        ("generated_answer", "TEXT"),
+        ("answer_correctness", "FLOAT"),
+        ("faithfulness", "FLOAT"),
+        ("citation_correctness", "FLOAT"),
+        ("abstention_result", "VARCHAR(32)"),
+    ],
+}
+
+
+def ensure_schema_migrations(target_engine: Engine) -> None:
+    """Safely add new nullable or defaulted columns to existing SQLite tables."""
+    inspector = inspect(target_engine)
+    existing_tables = set(inspector.get_table_names())
+
+    with target_engine.begin() as conn:
+        for table_name, columns in _COLUMN_MIGRATIONS.items():
+            if table_name not in existing_tables:
+                continue
+            existing_cols = {col["name"] for col in inspector.get_columns(table_name)}
+            for col_name, col_ddl in columns:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}")
+                    )
+
+
 def init_db() -> None:
-    """Register ORM models and create database tables if they do not exist."""
+    """Register ORM models, create missing tables, and migrate existing schema columns."""
     import backend.app.models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations(engine)
 
 
 def get_db() -> Generator[Session, None, None]:

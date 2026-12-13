@@ -1,8 +1,28 @@
 """Pydantic schemas for labeled evaluation datasets and questions."""
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+Answerability = Literal["answerable", "unanswerable", "partially_answerable"]
+FailureCategory = Literal[
+    "keyword_mismatch",
+    "semantic_retrieval_failure",
+    "keyword_retrieval_failure",
+    "ranking_failure",
+    "multi_part_question",
+    "insufficient_context",
+    "potentially_unavailable",
+    "none",
+]
+QuestionType = Literal[
+    "factual",
+    "paraphrase",
+    "multi_part",
+    "context_dependent",
+    "unanswerable",
+]
 
 
 def _validate_non_empty_text(value: str, field_name: str) -> str:
@@ -13,9 +33,23 @@ def _validate_non_empty_text(value: str, field_name: str) -> str:
     return stripped
 
 
-def _normalize_relevant_chunk_ids(chunk_ids: list[str]) -> list[str]:
+def _normalize_optional_text(value: str | None) -> str | None:
+    """Strip optional string values and collapse blank strings to None."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _normalize_relevant_chunk_ids(
+    chunk_ids: list[str],
+    *,
+    allow_empty: bool = False,
+) -> list[str]:
     """Validate, strip, and deduplicate relevant_chunk_ids preserving order."""
     if not chunk_ids:
+        if allow_empty:
+            return []
         raise ValueError("relevant_chunk_ids must contain at least one chunk ID.")
 
     normalized: list[str] = []
@@ -34,7 +68,12 @@ class QuestionCreate(BaseModel):
     """Request payload for adding a labeled question to a dataset."""
 
     question_text: str
-    relevant_chunk_ids: list[str] = Field(min_length=1)
+    relevant_chunk_ids: list[str] = Field(default_factory=list)
+    expected_answer: str | None = None
+    answerability: Answerability = "answerable"
+    failure_category: FailureCategory = "none"
+    question_type: QuestionType | None = None
+    document_collection_id: str | None = None
 
     @field_validator("question_text")
     @classmethod
@@ -42,18 +81,33 @@ class QuestionCreate(BaseModel):
         """Reject empty or whitespace-only questions."""
         return _validate_non_empty_text(value, "question_text")
 
-    @field_validator("relevant_chunk_ids")
+    @field_validator("expected_answer", "document_collection_id")
     @classmethod
-    def validate_relevant_chunk_ids(cls, value: list[str]) -> list[str]:
-        """Require non-empty, unique, non-blank chunk IDs."""
-        return _normalize_relevant_chunk_ids(value)
+    def normalize_optional_fields(cls, value: str | None) -> str | None:
+        """Normalize optional text fields."""
+        return _normalize_optional_text(value)
+
+    @model_validator(mode="after")
+    def validate_chunks_for_answerability(self) -> "QuestionCreate":
+        """Require relevant chunks unless the question is marked unanswerable."""
+        allow_empty = self.answerability == "unanswerable"
+        self.relevant_chunk_ids = _normalize_relevant_chunk_ids(
+            self.relevant_chunk_ids,
+            allow_empty=allow_empty,
+        )
+        return self
 
 
 class QuestionUpdate(BaseModel):
-    """Request payload for updating an existing question or its relevant chunks."""
+    """Request payload for updating an existing question or its evaluation labels."""
 
     question_text: str | None = None
     relevant_chunk_ids: list[str] | None = None
+    expected_answer: str | None = None
+    answerability: Answerability | None = None
+    failure_category: FailureCategory | None = None
+    question_type: QuestionType | None = None
+    document_collection_id: str | None = None
 
     @field_validator("question_text")
     @classmethod
@@ -63,17 +117,23 @@ class QuestionUpdate(BaseModel):
             return None
         return _validate_non_empty_text(value, "question_text")
 
+    @field_validator("expected_answer", "document_collection_id")
+    @classmethod
+    def normalize_optional_fields(cls, value: str | None) -> str | None:
+        """Normalize optional text fields."""
+        return _normalize_optional_text(value)
+
     @field_validator("relevant_chunk_ids")
     @classmethod
     def validate_relevant_chunk_ids(cls, value: list[str] | None) -> list[str] | None:
-        """Validate non-empty, unique, non-blank chunk IDs when provided."""
+        """Deduplicate chunk IDs when provided; service enforces answerability rules."""
         if value is None:
             return None
-        return _normalize_relevant_chunk_ids(value)
+        return _normalize_relevant_chunk_ids(value, allow_empty=True)
 
 
 class QuestionResponse(BaseModel):
-    """Serialized evaluation question with its ground-truth chunk IDs."""
+    """Serialized evaluation question with ground-truth and preparation metadata."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -81,6 +141,11 @@ class QuestionResponse(BaseModel):
     dataset_id: str
     question_text: str
     relevant_chunk_ids: list[str]
+    expected_answer: str | None = None
+    answerability: Answerability = "answerable"
+    failure_category: FailureCategory = "none"
+    question_type: QuestionType | None = None
+    document_collection_id: str | None = None
     created_at: datetime
 
 
@@ -98,6 +163,7 @@ class DatasetCreate(BaseModel):
 
     dataset_name: str
     description: str | None = None
+    document_collection_id: str | None = None
 
     @field_validator("dataset_name")
     @classmethod
@@ -105,14 +171,11 @@ class DatasetCreate(BaseModel):
         """Reject empty or whitespace-only dataset names."""
         return _validate_non_empty_text(value, "dataset_name")
 
-    @field_validator("description")
+    @field_validator("description", "document_collection_id")
     @classmethod
-    def normalize_description(cls, value: str | None) -> str | None:
-        """Normalize optional description strings."""
-        if value is None:
-            return None
-        stripped = value.strip()
-        return stripped or None
+    def normalize_optional_fields(cls, value: str | None) -> str | None:
+        """Normalize optional string fields."""
+        return _normalize_optional_text(value)
 
 
 class DatasetSummary(BaseModel):
@@ -123,6 +186,7 @@ class DatasetSummary(BaseModel):
     dataset_id: str
     dataset_name: str
     description: str | None = None
+    document_collection_id: str | None = None
     question_count: int
     created_at: datetime
 
@@ -140,6 +204,7 @@ class DatasetDetailResponse(BaseModel):
     dataset_id: str
     dataset_name: str
     description: str | None = None
+    document_collection_id: str | None = None
     question_count: int
     created_at: datetime
     questions: list[QuestionResponse]

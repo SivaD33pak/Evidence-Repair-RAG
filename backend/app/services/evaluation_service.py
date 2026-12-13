@@ -9,14 +9,16 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 from uuid import uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from backend.app.config import Settings, validate_hybrid_weights
+from backend.app.config import Settings, validate_hybrid_weights, validate_rrf_constant
 from backend.app.models.chunk import Chunk
 from backend.app.models.experiment import Experiment, ExperimentQuestionResult
+from backend.app.schemas.dataset import Answerability, FailureCategory, QuestionType
 from backend.app.schemas.experiment import (
     ExperimentDetailResponse,
     ExperimentRunRequest,
@@ -159,6 +161,21 @@ def hit_at_k(
     return 1.0 if any(chunk_id in relevant_set for chunk_id in top_k_ids) else 0.0
 
 
+def _build_retrieval_metrics_dict(
+    precision: float | None,
+    recall: float | None,
+    reciprocal_rank: float | None,
+    hit: float | None,
+) -> dict[str, float | None]:
+    """Return structured per-question retrieval metrics dictionary."""
+    return {
+        "precision_at_k": precision,
+        "recall_at_k": recall,
+        "reciprocal_rank": reciprocal_rank,
+        "hit_at_k": hit,
+    }
+
+
 def evaluate_question_retrieval(
     question_id: str,
     question_text: str,
@@ -166,6 +183,11 @@ def evaluate_question_retrieval(
     relevant_chunk_ids: Sequence[str],
     k: int,
     latency_ms: float,
+    *,
+    expected_answer: str | None = None,
+    answerability: Answerability | None = None,
+    failure_category: FailureCategory | None = None,
+    question_type: QuestionType | None = None,
 ) -> QuestionEvaluationResult:
     """Evaluate retrieved results for one question, handling missing labels explicitly."""
     _validate_k(k)
@@ -185,8 +207,23 @@ def evaluate_question_retrieval(
             recall_at_k=None,
             reciprocal_rank=None,
             hit_at_k=None,
+            retrieval_metrics=_build_retrieval_metrics_dict(None, None, None, None),
             latency_ms=latency_ms,
+            expected_answer=expected_answer,
+            generated_answer=None,
+            answer_correctness=None,
+            faithfulness=None,
+            citation_correctness=None,
+            answerability=answerability,
+            failure_category=failure_category,
+            question_type=question_type,
+            abstention_result=None,
         )
+
+    precision_val = precision_at_k(retrieved_ids, normalized_relevant, k)
+    recall_val = recall_at_k(retrieved_ids, normalized_relevant, k)
+    rr_val = reciprocal_rank_at_k(retrieved_ids, normalized_relevant, k)
+    hit_val = hit_at_k(retrieved_ids, normalized_relevant, k)
 
     return QuestionEvaluationResult(
         question_id=question_id,
@@ -195,11 +232,23 @@ def evaluate_question_retrieval(
         relevant_chunk_ids=normalized_relevant,
         retrieved_chunk_ids=retrieved_ids,
         retrieved_chunks=retrieved_list,
-        precision_at_k=precision_at_k(retrieved_ids, normalized_relevant, k),
-        recall_at_k=recall_at_k(retrieved_ids, normalized_relevant, k),
-        reciprocal_rank=reciprocal_rank_at_k(retrieved_ids, normalized_relevant, k),
-        hit_at_k=hit_at_k(retrieved_ids, normalized_relevant, k),
+        precision_at_k=precision_val,
+        recall_at_k=recall_val,
+        reciprocal_rank=rr_val,
+        hit_at_k=hit_val,
+        retrieval_metrics=_build_retrieval_metrics_dict(
+            precision_val, recall_val, rr_val, hit_val
+        ),
         latency_ms=latency_ms,
+        expected_answer=expected_answer,
+        generated_answer=None,
+        answer_correctness=None,
+        faithfulness=None,
+        citation_correctness=None,
+        answerability=answerability,
+        failure_category=failure_category,
+        question_type=question_type,
+        abstention_result=None,
     )
 
 
@@ -232,8 +281,8 @@ def _resolve_embedding_model_name(
     settings: Settings,
     strategy: str,
 ) -> str | None:
-    """Return the active embedding model name when vector/hybrid retrieval is used."""
-    if strategy not in ("vector", "hybrid"):
+    """Return the active embedding model name when dense retrieval is used."""
+    if strategy not in ("vector", "hybrid", "rrf"):
         return None
 
     vector_retriever = retrieval_service._retrievers.get("vector")
@@ -271,6 +320,7 @@ def to_experiment_summary(experiment: Experiment) -> ExperimentSummary:
         initial_top_k=experiment.initial_top_k,
         dense_weight=experiment.dense_weight,
         bm25_weight=experiment.bm25_weight,
+        rrf_constant=experiment.rrf_constant,
         reranking_enabled=experiment.reranking_enabled,
         reranker_model=experiment.reranker_model,
         question_count=experiment.question_count,
@@ -300,7 +350,22 @@ def to_experiment_detail(experiment: Experiment) -> ExperimentDetailResponse:
             recall_at_k=row.recall_at_k,
             reciprocal_rank=row.reciprocal_rank,
             hit_at_k=row.hit_at_k,
+            retrieval_metrics=_build_retrieval_metrics_dict(
+                row.precision_at_k,
+                row.recall_at_k,
+                row.reciprocal_rank,
+                row.hit_at_k,
+            ),
             latency_ms=row.latency_ms,
+            expected_answer=row.expected_answer,
+            generated_answer=row.generated_answer,
+            answer_correctness=row.answer_correctness,
+            faithfulness=row.faithfulness,
+            citation_correctness=row.citation_correctness,
+            answerability=cast(Answerability | None, row.answerability),
+            failure_category=cast(FailureCategory | None, row.failure_category),
+            question_type=cast(QuestionType | None, row.question_type),
+            abstention_result=row.abstention_result,
         )
         for row in experiment.question_results
     ]
@@ -357,8 +422,16 @@ def run_experiment(
         )
         validate_hybrid_weights(used_dense_weight, used_bm25_weight)
 
+    is_rrf = strategy == "rrf"
+    used_rrf_constant: int | None = None
+    if is_rrf:
+        used_rrf_constant = (
+            payload.rrf_constant if payload.rrf_constant is not None else settings.rrf_constant
+        )
+        validate_rrf_constant(used_rrf_constant)
+
     used_initial_top_k: int | None = None
-    if payload.reranking_enabled or is_hybrid:
+    if payload.reranking_enabled or is_hybrid or is_rrf:
         used_initial_top_k = (
             payload.initial_top_k
             if payload.initial_top_k is not None
@@ -381,18 +454,11 @@ def run_experiment(
     question_eval_results: list[QuestionEvaluationResult] = []
     for question in dataset.questions:
         normalized_labels = _dedupe_preserve_order(question.relevant_chunk_ids or [])
-        if not normalized_labels:
-            question_eval_results.append(
-                evaluate_question_retrieval(
-                    question_id=question.id,
-                    question_text=question.question_text,
-                    retrieved_results=[],
-                    relevant_chunk_ids=[],
-                    k=resolved_top_k,
-                    latency_ms=0.0,
-                )
-            )
-            continue
+        q_answerability = cast(
+            Answerability, question.answerability or "answerable"
+        )
+        q_failure = cast(FailureCategory, question.failure_category or "none")
+        q_type = cast(QuestionType | None, question.question_type)
 
         start_time = time.perf_counter()
         retrieved = retrieval_service.search(
@@ -403,6 +469,7 @@ def run_experiment(
             initial_top_k=used_initial_top_k,
             dense_weight=used_dense_weight,
             bm25_weight=used_bm25_weight,
+            rrf_constant=used_rrf_constant,
         )
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
 
@@ -414,6 +481,10 @@ def run_experiment(
                 relevant_chunk_ids=normalized_labels,
                 k=resolved_top_k,
                 latency_ms=elapsed_ms,
+                expected_answer=question.expected_answer,
+                answerability=q_answerability,
+                failure_category=q_failure,
+                question_type=q_type,
             )
         )
 
@@ -432,6 +503,7 @@ def run_experiment(
         initial_top_k=used_initial_top_k,
         dense_weight=used_dense_weight,
         bm25_weight=used_bm25_weight,
+        rrf_constant=used_rrf_constant,
         reranking_enabled=payload.reranking_enabled,
         reranker_model=used_reranker_model,
         question_count=aggregate.question_count,
@@ -456,6 +528,15 @@ def run_experiment(
             reciprocal_rank=item.reciprocal_rank,
             hit_at_k=item.hit_at_k,
             latency_ms=item.latency_ms,
+            expected_answer=item.expected_answer,
+            answerability=item.answerability,
+            failure_category=item.failure_category,
+            question_type=item.question_type,
+            generated_answer=None,
+            answer_correctness=None,
+            faithfulness=None,
+            citation_correctness=None,
+            abstention_result=None,
         )
         for item in question_eval_results
     ]

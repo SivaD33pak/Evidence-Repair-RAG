@@ -25,6 +25,7 @@ class Dataset(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     dataset_name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    document_collection_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now
     )

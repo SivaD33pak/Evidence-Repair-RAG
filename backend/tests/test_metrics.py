@@ -143,3 +143,34 @@ def test_aggregate_metrics_fail_when_all_questions_are_unlabeled() -> None:
     )
     with pytest.raises(EvaluationError, match="no labeled questions"):
         compute_aggregate_metrics([unlabeled_only])
+
+
+def test_question_evaluation_preserves_extended_metadata_and_nullable_placeholders() -> None:
+    """Extended question labels carry through without fabricating future Phase 15 scores."""
+    evaluated = evaluate_question_retrieval(
+        question_id="q_ext",
+        question_text="What CGPA is required?",
+        retrieved_results=[_make_result("c1", 1)],
+        relevant_chunk_ids=["c1"],
+        k=1,
+        latency_ms=4.2,
+        expected_answer="7.0 CGPA",
+        answerability="answerable",
+        failure_category="none",
+        question_type="factual",
+    )
+    assert evaluated.retrieval_metrics == {
+        "precision_at_k": 1.0,
+        "recall_at_k": 1.0,
+        "reciprocal_rank": 1.0,
+        "hit_at_k": 1.0,
+    }
+    assert evaluated.expected_answer == "7.0 CGPA"
+    assert evaluated.answerability == "answerable"
+    assert evaluated.failure_category == "none"
+    assert evaluated.question_type == "factual"
+    assert evaluated.generated_answer is None
+    assert evaluated.answer_correctness is None
+    assert evaluated.faithfulness is None
+    assert evaluated.citation_correctness is None
+    assert evaluated.abstention_result is None

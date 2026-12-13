@@ -2,13 +2,16 @@
 
 from backend.app.schemas.chunk import ChunkResponse
 from backend.app.schemas.dataset import (
+    Answerability,
     DatasetCreate,
     DatasetDetailResponse,
     DatasetListResponse,
     DatasetSummary,
+    FailureCategory,
     QuestionCreate,
     QuestionDeleteResponse,
     QuestionResponse,
+    QuestionType,
     QuestionUpdate,
 )
 from backend.app.schemas.document import (
@@ -40,6 +43,7 @@ from backend.app.schemas.retrieval import (
 )
 
 __all__ = [
+    "Answerability",
     "ChunkResponse",
     "DatasetCreate",
     "DatasetDetailResponse",
@@ -53,12 +57,14 @@ __all__ = [
     "ExperimentListResponse",
     "ExperimentRunRequest",
     "ExperimentSummary",
+    "FailureCategory",
     "GenerationRequest",
     "GenerationResponse",
     "QuestionCreate",
     "QuestionDeleteResponse",
     "QuestionEvaluationResult",
     "QuestionResponse",
+    "QuestionType",
     "QuestionUpdate",
     "RerankRequest",
     "RerankResponse",

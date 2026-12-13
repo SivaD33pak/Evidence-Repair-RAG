@@ -31,6 +31,15 @@ class Question(Base):
     )
     question_text: Mapped[str] = mapped_column(Text, nullable=False)
     relevant_chunk_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    expected_answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    answerability: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="answerable"
+    )
+    failure_category: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="none"
+    )
+    question_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    document_collection_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now
     )

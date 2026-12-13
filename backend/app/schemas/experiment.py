@@ -4,7 +4,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from backend.app.config import validate_hybrid_weights
+from backend.app.config import validate_hybrid_weights, validate_rrf_constant
+from backend.app.schemas.dataset import Answerability, FailureCategory, QuestionType
 from backend.app.schemas.retrieval import RetrievalResult
 
 
@@ -17,6 +18,7 @@ class ExperimentRunRequest(BaseModel):
     initial_top_k: int | None = Field(default=None, gt=0)
     dense_weight: float | None = Field(default=None, ge=0.0)
     bm25_weight: float | None = Field(default=None, ge=0.0)
+    rrf_constant: int | None = Field(default=None, gt=0)
     reranking_enabled: bool = False
 
     @field_validator("dataset_id")
@@ -43,6 +45,8 @@ class ExperimentRunRequest(BaseModel):
         if self.retrieval_strategy == "hybrid":
             if self.dense_weight is not None and self.bm25_weight is not None:
                 validate_hybrid_weights(self.dense_weight, self.bm25_weight)
+        if self.rrf_constant is not None:
+            validate_rrf_constant(self.rrf_constant)
         if (
             self.initial_top_k is not None
             and self.top_k is not None
@@ -67,7 +71,17 @@ class QuestionEvaluationResult(BaseModel):
     recall_at_k: float | None = None
     reciprocal_rank: float | None = None
     hit_at_k: float | None = None
+    retrieval_metrics: dict[str, float | None] | None = None
     latency_ms: float
+    expected_answer: str | None = None
+    generated_answer: str | None = None
+    answer_correctness: float | None = None
+    faithfulness: float | None = None
+    citation_correctness: float | None = None
+    answerability: Answerability | None = None
+    failure_category: FailureCategory | None = None
+    question_type: QuestionType | None = None
+    abstention_result: str | None = None
 
 
 class ExperimentSummary(BaseModel):
@@ -84,6 +98,7 @@ class ExperimentSummary(BaseModel):
     initial_top_k: int | None = None
     dense_weight: float | None = None
     bm25_weight: float | None = None
+    rrf_constant: int | None = None
     reranking_enabled: bool
     reranker_model: str | None = None
     question_count: int

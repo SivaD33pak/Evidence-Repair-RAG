@@ -1227,3 +1227,443 @@ def test_rrf_search_rerank_and_generation_endpoints(api_client: TestClient) -> N
     assert gen_body["answer"] == "7.0 CGPA."
     assert gen_body["retrieval_results"][0]["score_type"] == "rrf"
 
+
+def test_extended_dataset_fields_validation_and_rrf_experiments(
+    api_client: TestClient,
+) -> None:
+    """Datasets and experiments must support Update 2 fields, unanswerable, and RRF."""
+    from backend.app.services import dataset_service
+
+    pdf_bytes = _make_pdf_bytes(
+        [
+            "Placement eligibility requires a minimum 7.0 CGPA and zero backlogs.",
+            "Library borrowing limit is five books for undergraduate students.",
+        ]
+    )
+    doc_a = api_client.post(
+        "/documents/upload",
+        files={"file": ("campus_a.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert doc_a.status_code == 201
+    doc_a_id = doc_a.json()["document_id"]
+    chunks_a = api_client.get(f"/documents/{doc_a_id}/chunks").json()["chunks"]
+    placement_cid = next(c["chunk_id"] for c in chunks_a if "7.0 CGPA" in c["text"])
+    library_cid = next(c["chunk_id"] for c in chunks_a if "five books" in c["text"])
+
+    doc_b = api_client.post(
+        "/documents/upload",
+        files={"file": ("campus_b.txt", b"Hostel gates close at 10 PM.", "text/plain")},
+    )
+    assert doc_b.status_code == 201
+    doc_b_id = doc_b.json()["document_id"]
+    chunk_b = api_client.get(f"/documents/{doc_b_id}/chunks").json()["chunks"][0]["chunk_id"]
+
+    # Create dataset with optional document_collection_id
+    ds = api_client.post(
+        "/datasets",
+        json={
+            "dataset_name": "Extended Eval v2",
+            "description": "Pre-Phase 9 enhanced schema test",
+            "document_collection_id": "campus_collection_v1",
+        },
+    )
+    assert ds.status_code == 201
+    ds_body = ds.json()
+    dataset_id = ds_body["dataset_id"]
+    assert ds_body["document_collection_id"] == "campus_collection_v1"
+
+    # Reject invalid enum values at API boundary (422)
+    assert (
+        api_client.post(
+            f"/datasets/{dataset_id}/questions",
+            json={
+                "question_text": "Invalid answerability?",
+                "relevant_chunk_ids": [placement_cid],
+                "answerability": "maybe",
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        api_client.post(
+            f"/datasets/{dataset_id}/questions",
+            json={
+                "question_text": "Invalid failure category?",
+                "relevant_chunk_ids": [placement_cid],
+                "failure_category": "hallucination",
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        api_client.post(
+            f"/datasets/{dataset_id}/questions",
+            json={
+                "question_text": "Invalid question type?",
+                "relevant_chunk_ids": [placement_cid],
+                "question_type": "essay",
+            },
+        ).status_code
+        == 422
+    )
+
+    # Reject invalid enums directly at service layer too
+    override_db = next(app.dependency_overrides[get_db]())
+    try:
+        with pytest.raises(ValueError, match="Invalid answerability"):
+            dataset_service.add_question(
+                override_db,
+                dataset_id,
+                "Bad enum?",
+                [placement_cid],
+                answerability="invalid",
+            )
+    finally:
+        override_db.close()
+
+    # Reject empty chunks for answerable/partially_answerable, and nonexistent chunk IDs
+    assert (
+        api_client.post(
+            f"/datasets/{dataset_id}/questions",
+            json={
+                "question_text": "Partial without chunks?",
+                "relevant_chunk_ids": [],
+                "answerability": "partially_answerable",
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        api_client.post(
+            f"/datasets/{dataset_id}/questions",
+            json={
+                "question_text": "Unknown chunk ref?",
+                "relevant_chunk_ids": ["missing_chunk_id"],
+            },
+        ).status_code
+        == 400
+    )
+
+    # Reject chunk outside document_collection_id when collection ID matches a Document.id
+    scoped_bad = api_client.post(
+        f"/datasets/{dataset_id}/questions",
+        json={
+            "question_text": "Wrong doc scope?",
+            "relevant_chunk_ids": [chunk_b],
+            "document_collection_id": doc_a_id,
+        },
+    )
+    assert scoped_bad.status_code == 400
+    assert doc_a_id in scoped_bad.json()["detail"]
+
+    # Add multi-chunk answerable question with all extended metadata
+    q1 = api_client.post(
+        f"/datasets/{dataset_id}/questions",
+        json={
+            "question_text": "What are placement CGPA and library borrowing rules?",
+            "relevant_chunk_ids": [placement_cid, library_cid],
+            "expected_answer": "Minimum 7.0 CGPA and up to five books.",
+            "answerability": "partially_answerable",
+            "failure_category": "multi_part_question",
+            "question_type": "multi_part",
+            "document_collection_id": doc_a_id,
+        },
+    )
+    assert q1.status_code == 201
+    q1_body = q1.json()
+    assert q1_body["relevant_chunk_ids"] == [placement_cid, library_cid]
+    assert q1_body["expected_answer"] == "Minimum 7.0 CGPA and up to five books."
+    assert q1_body["answerability"] == "partially_answerable"
+    assert q1_body["failure_category"] == "multi_part_question"
+    assert q1_body["question_type"] == "multi_part"
+    assert q1_body["document_collection_id"] == doc_a_id
+
+    # Add unanswerable question cleanly with relevant_chunk_ids=[]
+    q2 = api_client.post(
+        f"/datasets/{dataset_id}/questions",
+        json={
+            "question_text": "What is the campus shuttle bus fare to the airport?",
+            "relevant_chunk_ids": [],
+            "answerability": "unanswerable",
+            "failure_category": "potentially_unavailable",
+            "question_type": "unanswerable",
+        },
+    )
+    assert q2.status_code == 201
+    q2_body = q2.json()
+    assert q2_body["relevant_chunk_ids"] == []
+    assert q2_body["answerability"] == "unanswerable"
+    assert q2_body["document_collection_id"] == "campus_collection_v1"
+
+    # Reject changing unanswerable -> answerable without providing relevant_chunk_ids
+    assert (
+        api_client.put(
+            f"/datasets/{dataset_id}/questions/{q2_body['question_id']}",
+            json={"answerability": "answerable"},
+        ).status_code
+        == 400
+    )
+
+    # Update q1 metadata and explicitly clear expected_answer with null
+    q1_upd = api_client.put(
+        f"/datasets/{dataset_id}/questions/{q1_body['question_id']}",
+        json={
+            "expected_answer": None,
+            "failure_category": "keyword_mismatch",
+            "question_type": "paraphrase",
+        },
+    )
+    assert q1_upd.status_code == 200
+    assert q1_upd.json()["expected_answer"] is None
+    assert q1_upd.json()["failure_category"] == "keyword_mismatch"
+    assert q1_upd.json()["question_type"] == "paraphrase"
+    assert q1_upd.json()["answerability"] == "partially_answerable"
+
+    # Run RRF experiment (with custom rrf_constant and reranking)
+    rrf_exp = api_client.post(
+        "/experiments/run",
+        json={
+            "dataset_id": dataset_id,
+            "retrieval_strategy": "rrf",
+            "top_k": 2,
+            "rrf_constant": 45,
+            "reranking_enabled": True,
+        },
+    )
+    assert rrf_exp.status_code == 201
+    rrf_body = rrf_exp.json()
+    assert rrf_body["retrieval_strategy"] == "rrf"
+    assert rrf_body["rrf_constant"] == 45
+    assert rrf_body["embedding_model"] == "api-test-embedder"
+    assert rrf_body["initial_top_k"] == 20
+    assert rrf_body["dense_weight"] is None
+    assert rrf_body["bm25_weight"] is None
+    assert rrf_body["reranking_enabled"] is True
+    assert rrf_body["reranker_model"] == "api-test-reranker"
+    assert rrf_body["question_count"] == 2
+    assert rrf_body["labeled_question_count"] == 1
+    assert rrf_body["skipped_unlabeled_count"] == 1
+
+    # Inspect per-question traces including unanswerable and nullable Phase 15 fields
+    q_by_id = {item["question_id"]: item for item in rrf_body["question_results"]}
+    eval_q1 = q_by_id[q1_body["question_id"]]
+    assert eval_q1["status"] == "evaluated"
+    assert eval_q1["retrieval_metrics"]["precision_at_k"] == eval_q1["precision_at_k"]
+    assert eval_q1["answerability"] == "partially_answerable"
+    assert eval_q1["failure_category"] == "keyword_mismatch"
+    assert eval_q1["question_type"] == "paraphrase"
+    assert eval_q1["generated_answer"] is None
+    assert eval_q1["answer_correctness"] is None
+    assert eval_q1["faithfulness"] is None
+    assert eval_q1["citation_correctness"] is None
+    assert eval_q1["abstention_result"] is None
+
+    eval_q2 = q_by_id[q2_body["question_id"]]
+    assert eval_q2["status"] == "skipped_unlabeled"
+    assert eval_q2["precision_at_k"] is None
+    assert eval_q2["recall_at_k"] is None
+    assert len(eval_q2["retrieved_chunks"]) > 0
+    assert eval_q2["answerability"] == "unanswerable"
+    assert eval_q2["abstention_result"] is None
+
+    # Non-RRF experiment leaves rrf_constant=None
+    bm25_exp = api_client.post(
+        "/experiments/run",
+        json={
+            "dataset_id": dataset_id,
+            "retrieval_strategy": "bm25",
+            "top_k": 2,
+            "reranking_enabled": False,
+        },
+    )
+    assert bm25_exp.status_code == 201
+    assert bm25_exp.json()["rrf_constant"] is None
+
+
+def test_legacy_sqlite_schema_migrates_without_data_loss(tmp_path: Path) -> None:
+    """Existing pre-Update-2 SQLite databases must migrate cleanly and preserve rows."""
+    import json
+    import sqlite3
+
+    from backend.app.database import ensure_schema_migrations
+
+    legacy_db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db_path)
+    conn.executescript(
+        """
+        CREATE TABLE datasets (
+            id VARCHAR(64) PRIMARY KEY,
+            dataset_name VARCHAR(255) NOT NULL,
+            description TEXT,
+            created_at DATETIME NOT NULL
+        );
+        CREATE TABLE questions (
+            id VARCHAR(64) PRIMARY KEY,
+            dataset_id VARCHAR(64) NOT NULL,
+            question_text TEXT NOT NULL,
+            relevant_chunk_ids JSON NOT NULL,
+            created_at DATETIME NOT NULL
+        );
+        CREATE TABLE experiments (
+            id VARCHAR(64) PRIMARY KEY,
+            dataset_id VARCHAR(64) NOT NULL,
+            dataset_name VARCHAR(255) NOT NULL,
+            retrieval_strategy VARCHAR(32) NOT NULL,
+            embedding_model VARCHAR(255),
+            chunk_size INTEGER NOT NULL,
+            chunk_overlap INTEGER NOT NULL,
+            top_k INTEGER NOT NULL,
+            initial_top_k INTEGER,
+            dense_weight FLOAT,
+            bm25_weight FLOAT,
+            reranking_enabled BOOLEAN NOT NULL,
+            reranker_model VARCHAR(255),
+            question_count INTEGER NOT NULL,
+            labeled_question_count INTEGER NOT NULL,
+            skipped_unlabeled_count INTEGER NOT NULL,
+            avg_precision_at_k FLOAT NOT NULL,
+            avg_recall_at_k FLOAT NOT NULL,
+            mrr FLOAT NOT NULL,
+            hit_rate_at_k FLOAT NOT NULL,
+            avg_latency_ms FLOAT NOT NULL,
+            trace_file_path VARCHAR(512),
+            created_at DATETIME NOT NULL
+        );
+        CREATE TABLE experiment_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            experiment_id VARCHAR(64) NOT NULL,
+            question_id VARCHAR(64) NOT NULL,
+            question_text TEXT NOT NULL,
+            relevant_chunk_ids JSON NOT NULL,
+            retrieved_chunks JSON NOT NULL,
+            status VARCHAR(32) NOT NULL,
+            precision_at_k FLOAT,
+            recall_at_k FLOAT,
+            reciprocal_rank FLOAT,
+            hit_at_k FLOAT,
+            latency_ms FLOAT NOT NULL
+        );
+        """
+    )
+    now_iso = "2026-12-12 10:00:00"
+    conn.execute(
+        "INSERT INTO datasets (id, dataset_name, description, created_at) VALUES (?, ?, ?, ?)",
+        ("ds_legacy", "Legacy Campus Eval", "Created before Update 2", now_iso),
+    )
+    conn.execute(
+        "INSERT INTO questions (id, dataset_id, question_text, relevant_chunk_ids, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ("q_legacy", "ds_legacy", "Legacy question?", json.dumps(["doc_1_chunk_0000"]), now_iso),
+    )
+    conn.execute(
+        "INSERT INTO experiments VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "exp_legacy",
+            "ds_legacy",
+            "Legacy Campus Eval",
+            "vector",
+            "sentence-transformers/all-MiniLM-L6-v2",
+            500,
+            50,
+            3,
+            None,
+            None,
+            None,
+            0,
+            None,
+            1,
+            1,
+            0,
+            0.3333,
+            1.0,
+            1.0,
+            1.0,
+            12.5,
+            None,
+            now_iso,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO experiment_results "
+        "(experiment_id, question_id, question_text, relevant_chunk_ids, retrieved_chunks, "
+        "status, precision_at_k, recall_at_k, reciprocal_rank, hit_at_k, latency_ms) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "exp_legacy",
+            "q_legacy",
+            "Legacy question?",
+            json.dumps(["doc_1_chunk_0000"]),
+            json.dumps(
+                [
+                    {
+                        "chunk_id": "doc_1_chunk_0000",
+                        "document_id": "doc_1",
+                        "document_name": "legacy.txt",
+                        "chunk_index": 0,
+                        "page_number": None,
+                        "text": "Legacy chunk text",
+                        "rank": 1,
+                        "score": 0.9,
+                        "score_type": "cosine_similarity",
+                    }
+                ]
+            ),
+            "evaluated",
+            0.3333,
+            1.0,
+            1.0,
+            1.0,
+            12.5,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    legacy_engine = create_engine(
+        f"sqlite:///{legacy_db_path}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=legacy_engine)
+    ensure_schema_migrations(legacy_engine)
+    # Second run must be safely idempotent
+    ensure_schema_migrations(legacy_engine)
+
+    LegacySessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=legacy_engine)
+
+    def _override_legacy_db() -> Generator[Session, None, None]:
+        db = LegacySessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_legacy_db
+    try:
+        with TestClient(app) as client:
+            ds_resp = client.get("/datasets/ds_legacy")
+            assert ds_resp.status_code == 200
+            ds_json = ds_resp.json()
+            assert ds_json["dataset_name"] == "Legacy Campus Eval"
+            assert ds_json["document_collection_id"] is None
+            q_json = ds_json["questions"][0]
+            assert q_json["question_id"] == "q_legacy"
+            assert q_json["expected_answer"] is None
+            assert q_json["answerability"] == "answerable"
+            assert q_json["failure_category"] == "none"
+            assert q_json["question_type"] is None
+
+            exp_resp = client.get("/experiments/exp_legacy")
+            assert exp_resp.status_code == 200
+            exp_json = exp_resp.json()
+            assert exp_json["rrf_constant"] is None
+            assert exp_json["avg_precision_at_k"] == pytest.approx(0.3333)
+            q_res = exp_json["question_results"][0]
+            assert q_res["expected_answer"] is None
+            assert q_res["generated_answer"] is None
+            assert q_res["answer_correctness"] is None
+            assert q_res["abstention_result"] is None
+    finally:
+        app.dependency_overrides.clear()
+        legacy_engine.dispose()
+
+

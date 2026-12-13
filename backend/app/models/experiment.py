@@ -35,6 +35,7 @@ class Experiment(Base):
     initial_top_k: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dense_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
     bm25_weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+    rrf_constant: Mapped[int | None] = mapped_column(Integer, nullable=True)
     reranking_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     reranker_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
@@ -84,6 +85,16 @@ class ExperimentQuestionResult(Base):
     reciprocal_rank: Mapped[float | None] = mapped_column(Float, nullable=True)
     hit_at_k: Mapped[float | None] = mapped_column(Float, nullable=True)
     latency_ms: Mapped[float] = mapped_column(Float, nullable=False)
+
+    expected_answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    answerability: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    failure_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    question_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    generated_answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    answer_correctness: Mapped[float | None] = mapped_column(Float, nullable=True)
+    faithfulness: Mapped[float | None] = mapped_column(Float, nullable=True)
+    citation_correctness: Mapped[float | None] = mapped_column(Float, nullable=True)
+    abstention_result: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     experiment: Mapped["Experiment"] = relationship(
         "Experiment",

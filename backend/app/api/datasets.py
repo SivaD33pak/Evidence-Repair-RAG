@@ -1,6 +1,6 @@
 """Evaluation dataset and labeled question management API routes."""
 
-from typing import Annotated
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -9,13 +9,16 @@ from backend.app.database import get_db
 from backend.app.models.dataset import Dataset
 from backend.app.models.question import Question
 from backend.app.schemas.dataset import (
+    Answerability,
     DatasetCreate,
     DatasetDetailResponse,
     DatasetListResponse,
     DatasetSummary,
+    FailureCategory,
     QuestionCreate,
     QuestionDeleteResponse,
     QuestionResponse,
+    QuestionType,
     QuestionUpdate,
 )
 from backend.app.services import dataset_service
@@ -35,6 +38,11 @@ def _to_question_response(question: Question) -> QuestionResponse:
         dataset_id=question.dataset_id,
         question_text=question.question_text,
         relevant_chunk_ids=list(question.relevant_chunk_ids),
+        expected_answer=question.expected_answer,
+        answerability=cast(Answerability, question.answerability or "answerable"),
+        failure_category=cast(FailureCategory, question.failure_category or "none"),
+        question_type=cast(QuestionType | None, question.question_type),
+        document_collection_id=question.document_collection_id,
         created_at=question.created_at,
     )
 
@@ -45,6 +53,7 @@ def _to_dataset_summary(dataset: Dataset) -> DatasetSummary:
         dataset_id=dataset.id,
         dataset_name=dataset.dataset_name,
         description=dataset.description,
+        document_collection_id=dataset.document_collection_id,
         question_count=len(dataset.questions),
         created_at=dataset.created_at,
     )
@@ -56,6 +65,7 @@ def _to_dataset_detail(dataset: Dataset) -> DatasetDetailResponse:
         dataset_id=dataset.id,
         dataset_name=dataset.dataset_name,
         description=dataset.description,
+        document_collection_id=dataset.document_collection_id,
         question_count=len(dataset.questions),
         created_at=dataset.created_at,
         questions=[_to_question_response(q) for q in dataset.questions],
@@ -73,6 +83,7 @@ def create_dataset(
             db=db,
             dataset_name=payload.dataset_name,
             description=payload.description,
+            document_collection_id=payload.document_collection_id,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -123,6 +134,11 @@ def add_question(
             dataset_id=dataset_id,
             question_text=payload.question_text,
             relevant_chunk_ids=payload.relevant_chunk_ids,
+            expected_answer=payload.expected_answer,
+            answerability=payload.answerability,
+            failure_category=payload.failure_category,
+            question_type=payload.question_type,
+            document_collection_id=payload.document_collection_id,
         )
     except DatasetNotFoundError as exc:
         raise HTTPException(
@@ -144,14 +160,23 @@ def update_question(
     payload: QuestionUpdate,
     db: Annotated[Session, Depends(get_db)],
 ) -> QuestionResponse:
-    """Update a question's text and/or validated relevant_chunk_ids."""
+    """Update a question's text, relevant chunks, and preparation metadata."""
+    kwargs: dict[str, Any] = {
+        "question_text": payload.question_text,
+        "relevant_chunk_ids": payload.relevant_chunk_ids,
+        "expected_answer": payload.expected_answer,
+        "answerability": payload.answerability,
+        "failure_category": payload.failure_category,
+        "question_type": payload.question_type,
+        "document_collection_id": payload.document_collection_id,
+        "provided_fields": set(payload.model_fields_set),
+    }
     try:
         question = dataset_service.update_question(
             db=db,
             dataset_id=dataset_id,
             question_id=question_id,
-            question_text=payload.question_text,
-            relevant_chunk_ids=payload.relevant_chunk_ids,
+            **kwargs,
         )
     except (DatasetNotFoundError, QuestionNotFoundError) as exc:
         raise HTTPException(
