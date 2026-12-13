@@ -417,3 +417,97 @@ def test_agentic_diagnose_validation_and_service_errors(agentic_client: TestClie
         json={"query": "What is CGPA?", "strategy": "vector"},
     )
     assert err_resp.status_code == 503
+
+
+def test_repair_execute_endpoint_happy_paths_and_validation(
+    agentic_client: TestClient,
+) -> None:
+    """POST /repair/execute runs validated repairs (strategy_switch, adjacent, expansion)."""
+    upload = agentic_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "campus_rules.txt",
+                (
+                    b"Placement eligibility requires a minimum CGPA of 7.5. "
+                    b"Students must also maintain 80% attendance in labs. "
+                    b"Library books can be borrowed for 14 days with a student ID."
+                ),
+                "text/plain",
+            )
+        },
+    )
+    assert upload.status_code == 201
+    doc_id = upload.json()["document_id"]
+    chunks_resp = agentic_client.get(f"/documents/{doc_id}/chunks")
+    assert chunks_resp.status_code == 200
+    doc_chunks = chunks_resp.json()["chunks"]
+    assert len(doc_chunks) >= 1
+    first_chunk_id = doc_chunks[0]["chunk_id"]
+
+    # 1. strategy_switch -> rrf
+    rrf_resp = agentic_client.post(
+        "/repair/execute",
+        json={
+            "query": "What is the minimum CGPA and attendance?",
+            "action_name": "strategy_switch",
+            "strategy": "hybrid",
+            "top_k": 3,
+            "action_parameters": {"previous_strategy": "hybrid", "target_strategy": "rrf"},
+        },
+    )
+    assert rrf_resp.status_code == 200
+    rrf_data = rrf_resp.json()
+    assert rrf_data["success"] is True
+    assert rrf_data["action_name"] == "strategy_switch"
+    assert rrf_data["ranking_and_score_info"]["target_strategy"] == "rrf"
+    assert rrf_data["retrieved_chunks"][0]["score_type"] == "rrf"
+
+    # 2. adjacent_chunk_retrieval via previous_chunk_ids
+    adj_resp = agentic_client.post(
+        "/repair/execute",
+        json={
+            "query": "What is the minimum CGPA?",
+            "action_name": "adjacent_chunk_retrieval",
+            "previous_chunk_ids": [first_chunk_id],
+        },
+    )
+    assert adj_resp.status_code == 200
+    assert adj_resp.json()["success"] is True
+    assert first_chunk_id in adj_resp.json()["original_chunk_ids"]
+
+    # 3. Invalid action_name -> 422
+    bad_action = agentic_client.post(
+        "/repair/execute",
+        json={"query": "What is CGPA?", "action_name": "unsupported_action"},
+    )
+    assert bad_action.status_code == 422
+
+    # 4. Unknown previous_chunk_ids -> 400
+    bad_chunk = agentic_client.post(
+        "/repair/execute",
+        json={
+            "query": "What is CGPA?",
+            "action_name": "adjacent_chunk_retrieval",
+            "previous_chunk_ids": ["non_existent_chunk_id"],
+        },
+    )
+    assert bad_chunk.status_code == 400
+
+    # 5. Invalid strategy_switch target -> 400
+    bad_strat = agentic_client.post(
+        "/repair/execute",
+        json={
+            "query": "What is CGPA?",
+            "action_name": "strategy_switch",
+            "action_parameters": {"target_strategy": "unknown_strategy"},
+        },
+    )
+    assert bad_strat.status_code == 400
+
+    # 6. Mode A non-regression check
+    mode_a = agentic_client.post(
+        "/retrieval/search",
+        json={"query": "minimum CGPA", "strategy": "rrf", "top_k": 2},
+    )
+    assert mode_a.status_code == 200

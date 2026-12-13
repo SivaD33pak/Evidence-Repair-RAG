@@ -5,13 +5,17 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends
+from sqlalchemy.orm import Session
 
 from backend.app.config import Settings, get_settings
+from backend.app.database import get_db
 from backend.app.services.bm25_service import BM25Service
 from backend.app.services.embedding_service import EmbeddingService
 from backend.app.services.evidence_inspector import EvidenceInspector
 from backend.app.services.failure_diagnoser import FailureDiagnoser
 from backend.app.services.generation_service import GenerationService
+from backend.app.services.repair_executor import RepairExecutor
+from backend.app.services.repair_planner import RepairPlanner
 from backend.app.services.reranking_service import RerankingService
 from backend.app.services.retrieval_service import (
     BM25Retriever,
@@ -160,4 +164,29 @@ def get_failure_diagnoser(
         min_lexical_overlap=settings.diagnosis_min_lexical_overlap,
         short_chunk_chars=settings.diagnosis_short_chunk_chars,
         min_relevance=settings.evidence_min_relevance,
+    )
+
+
+def get_repair_planner(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> RepairPlanner:
+    """Provide a RepairPlanner configured with Phase 11 planner mode and Ollama."""
+    return RepairPlanner(
+        ollama_base_url=settings.ollama_base_url,
+        ollama_model=settings.ollama_model,
+        timeout_seconds=settings.ollama_timeout_seconds,
+        planner_mode=settings.repair_planner_mode,  # type: ignore[arg-type]
+    )
+
+
+def get_repair_executor(
+    retrieval_service: Annotated[RetrievalService, Depends(get_retrieval_service)],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> RepairExecutor:
+    """Provide a RepairExecutor wired with RetrievalService, SQLite session, and settings."""
+    return RepairExecutor(
+        retrieval_service=retrieval_service,
+        db=db,
+        settings=settings,
     )

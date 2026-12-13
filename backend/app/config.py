@@ -41,6 +41,7 @@ def validate_rrf_constant(rrf_constant: int) -> None:
 VALID_EVIDENCE_INSPECTION_MODES = ("heuristic", "llm", "combined")
 VALID_DIAGNOSIS_MODES = ("rule_based", "llm_assisted", "combined")
 VALID_DIAGNOSIS_POLICIES = ("rule_first", "prefer_llm_when_ambiguous", "llm_first")
+VALID_REPAIR_PLANNER_MODES = ("rule_based", "llm_assisted", "combined")
 
 
 def validate_evidence_inspection_mode(mode: str) -> str:
@@ -69,6 +70,15 @@ def validate_diagnosis_policy(policy: str) -> str:
     if normalized not in VALID_DIAGNOSIS_POLICIES:
         allowed = ", ".join(VALID_DIAGNOSIS_POLICIES)
         raise ValueError(f"diagnosis_policy must be one of ({allowed}), got {policy!r}.")
+    return normalized
+
+
+def validate_repair_planner_mode(mode: str) -> str:
+    """Normalize and validate the targeted repair planner mode."""
+    normalized = mode.strip().lower()
+    if normalized not in VALID_REPAIR_PLANNER_MODES:
+        allowed = ", ".join(VALID_REPAIR_PLANNER_MODES)
+        raise ValueError(f"repair_planner_mode must be one of ({allowed}), got {mode!r}.")
     return normalized
 
 
@@ -131,6 +141,20 @@ class Settings(BaseSettings):
     diagnosis_short_chunk_chars: int = 180
     diagnosis_expanded_k_multiplier: int = 3
 
+    # Phase 11: Targeted retrieval repair (starting defaults; tune on validation data)
+    repair_planner_mode: str = "rule_based"
+    repair_llm_enabled: bool = True
+    repair_max_query_chars: int = 300
+    repair_max_rewrite_alternatives: int = 2
+    repair_max_expansion_terms: int = 5
+    repair_max_expanded_top_k: int = 30
+    repair_expanded_k_multiplier: int = 3
+    repair_adjacent_window: int = 1
+    repair_max_adjacent_chunks: int = 10
+    max_subquestions: int = 3
+    repair_max_subquestion_chars: int = 200
+    repair_broader_top_k: int = 20
+
     # Optional project-local model cache paths (keeps downloads off C: drive)
     hf_home: str | None = None
     sentence_transformers_home: str | None = None
@@ -182,6 +206,27 @@ class Settings(BaseSettings):
             raise ValueError("DIAGNOSIS_SHORT_CHUNK_CHARS must be greater than 0.")
         if self.diagnosis_expanded_k_multiplier < 2:
             raise ValueError("DIAGNOSIS_EXPANDED_K_MULTIPLIER must be >= 2.")
+        self.repair_planner_mode = validate_repair_planner_mode(self.repair_planner_mode)
+        if self.repair_max_query_chars <= 0:
+            raise ValueError("REPAIR_MAX_QUERY_CHARS must be greater than 0.")
+        if self.repair_max_rewrite_alternatives < 1:
+            raise ValueError("REPAIR_MAX_REWRITE_ALTERNATIVES must be >= 1.")
+        if self.repair_max_expansion_terms < 1:
+            raise ValueError("REPAIR_MAX_EXPANSION_TERMS must be >= 1.")
+        if self.repair_max_expanded_top_k < 1:
+            raise ValueError("REPAIR_MAX_EXPANDED_TOP_K must be >= 1.")
+        if self.repair_expanded_k_multiplier < 2:
+            raise ValueError("REPAIR_EXPANDED_K_MULTIPLIER must be >= 2.")
+        if self.repair_adjacent_window < 1:
+            raise ValueError("REPAIR_ADJACENT_WINDOW must be >= 1.")
+        if self.repair_max_adjacent_chunks < 1:
+            raise ValueError("REPAIR_MAX_ADJACENT_CHUNKS must be >= 1.")
+        if self.max_subquestions < 1:
+            raise ValueError("MAX_SUBQUESTIONS must be >= 1.")
+        if self.repair_max_subquestion_chars <= 0:
+            raise ValueError("REPAIR_MAX_SUBQUESTION_CHARS must be greater than 0.")
+        if self.repair_broader_top_k < 1:
+            raise ValueError("REPAIR_BROADER_TOP_K must be >= 1.")
         return self
 
     def apply_cache_environment(self) -> None:

@@ -49,6 +49,12 @@ from backend.app.schemas.generation import (
     GenerationResponse,
     SourceCitation,
 )
+from backend.app.schemas.repair import (
+    RepairExecuteRequest,
+    RepairExecutionResult,
+    RepairPlan,
+    RepairPlannerMode,
+)
 from backend.app.schemas.retrieval import (
     RerankRequest,
     RerankResponse,
@@ -94,6 +100,10 @@ __all__ = [
     "QuestionType",
     "QuestionUpdate",
     "RepairActionType",
+    "RepairExecuteRequest",
+    "RepairExecutionResult",
+    "RepairPlan",
+    "RepairPlannerMode",
     "RerankRequest",
     "RerankResponse",
     "RetrievalResult",
