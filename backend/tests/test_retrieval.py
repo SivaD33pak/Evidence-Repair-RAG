@@ -643,3 +643,57 @@ def test_rrf_hybrid_retriever_preserves_metadata_and_validates_constant() -> Non
         retriever.retrieve("alpha", top_k=2, rrf_constant=0)
     with pytest.raises(ValueError, match="Query must not be empty"):
         retriever.retrieve("   ", top_k=2)
+
+
+def test_hybrid_and_rrf_handle_one_sided_empty_results_and_preserve_metadata() -> None:
+    """Hybrid and RRF must handle empty results on one side and preserve all source metadata."""
+    vec_only = [
+        RetrievalResult(
+            chunk_id="c_vec",
+            document_id="doc_pdf",
+            document_name="guide.pdf",
+            chunk_index=2,
+            page_number=7,
+            text="Vector-only passage.",
+            rank=1,
+            score=0.88,
+            score_type="cosine_similarity",
+        )
+    ]
+    bm25_only = [
+        RetrievalResult(
+            chunk_id="c_bm25",
+            document_id="doc_txt",
+            document_name="notes.txt",
+            chunk_index=0,
+            page_number=None,
+            text="BM25-only passage.",
+            rank=1,
+            score=4.2,
+            score_type="bm25",
+        )
+    ]
+
+    hybrid_vec_only = HybridRetriever(
+        vector_retriever=_StaticRetriever("vector", vec_only),
+        bm25_retriever=_StaticRetriever("bm25", []),
+    ).retrieve("query", top_k=3)
+    assert len(hybrid_vec_only) == 1
+    assert hybrid_vec_only[0].chunk_id == "c_vec"
+    assert hybrid_vec_only[0].document_id == "doc_pdf"
+    assert hybrid_vec_only[0].document_name == "guide.pdf"
+    assert hybrid_vec_only[0].page_number == 7
+    assert hybrid_vec_only[0].bm25_score is None
+    assert hybrid_vec_only[0].normalized_bm25_score == 0.0
+
+    rrf_bm25_only = RRFHybridRetriever(
+        vector_retriever=_StaticRetriever("vector", []),
+        bm25_retriever=_StaticRetriever("bm25", bm25_only),
+    ).retrieve("query", top_k=3)
+    assert len(rrf_bm25_only) == 1
+    assert rrf_bm25_only[0].chunk_id == "c_bm25"
+    assert rrf_bm25_only[0].document_id == "doc_txt"
+    assert rrf_bm25_only[0].document_name == "notes.txt"
+    assert rrf_bm25_only[0].page_number is None
+    assert rrf_bm25_only[0].vector_rank is None
+    assert rrf_bm25_only[0].bm25_rank == 1

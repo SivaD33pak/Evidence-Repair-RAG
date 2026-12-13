@@ -39,6 +39,15 @@ class GenerationRequest(BaseModel):
             raise ValueError("Query must not be empty or whitespace-only.")
         return stripped
 
+    @field_validator("strategy")
+    @classmethod
+    def normalize_strategy(cls, value: str) -> str:
+        """Normalize and reject blank strategy names."""
+        stripped = value.strip().lower()
+        if not stripped:
+            raise ValueError("strategy must not be empty or whitespace-only.")
+        return stripped
+
     @model_validator(mode="after")
     def validate_weights_not_both_zero(self) -> "GenerationRequest":
         """Reject explicit weights when both dense_weight and bm25_weight are zero."""

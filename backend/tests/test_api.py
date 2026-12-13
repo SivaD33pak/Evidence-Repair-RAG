@@ -3,8 +3,8 @@
 from collections.abc import Generator
 from pathlib import Path
 
-import fitz
 import httpx
+import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -68,7 +68,7 @@ class _KeywordRerankerModel:
 
 def _make_pdf_bytes(pages: list[str]) -> bytes:
     """Generate an in-memory PDF document with one text block per page."""
-    pdf = fitz.open()
+    pdf = pymupdf.open()
     for page_text in pages:
         page = pdf.new_page()
         page.insert_text((72, 72), page_text)
@@ -1665,5 +1665,286 @@ def test_legacy_sqlite_schema_migrates_without_data_loss(tmp_path: Path) -> None
     finally:
         app.dependency_overrides.clear()
         legacy_engine.dispose()
+
+
+def test_phase8_upload_errors_traversal_404_and_disk_cleanup(api_client: TestClient) -> None:
+    """Reject corrupt/blank/non-UTF-8 files, sanitize traversal names, return 404s, clean disk."""
+    # Whitespace-only TXT, non-UTF-8 TXT, blank PDF, corrupt PDF -> 400
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("blank.txt", b"   \n\t ", "text/plain")},
+        ).status_code
+        == 400
+    )
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("bad_utf8.txt", b"\xff\xfe\x00\x00", "text/plain")},
+        ).status_code
+        == 400
+    )
+    blank_pdf = pymupdf.open()
+    blank_pdf.new_page()
+    blank_pdf_bytes = blank_pdf.tobytes()
+    blank_pdf.close()
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("scan.pdf", blank_pdf_bytes, "application/pdf")},
+        ).status_code
+        == 400
+    )
+    assert (
+        api_client.post(
+            "/documents/upload",
+            files={"file": ("broken.pdf", b"%PDF-broken", "application/pdf")},
+        ).status_code
+        == 400
+    )
+
+    # Path traversal filenames are sanitized safely inside upload_directory
+    upload_dir = Path(app.dependency_overrides[get_settings]().upload_directory)
+    traversal_resp = api_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                r"..\..\evil_folder\safe_policy.txt",
+                b"Hostel quiet hours start at 10:30 PM.",
+                "text/plain",
+            )
+        },
+    )
+    assert traversal_resp.status_code == 201
+    doc_id = traversal_resp.json()["document_id"]
+    assert traversal_resp.json()["document_name"] == "safe_policy.txt"
+    stored_files = list(upload_dir.glob(f"{doc_id}_*"))
+    assert len(stored_files) == 1
+
+    # Deleting removes stored file from disk as well as DB/vectors/BM25
+    assert api_client.delete(f"/documents/{doc_id}").status_code == 200
+    assert not stored_files[0].exists()
+
+    # 404 responses for missing documents, datasets, questions, and experiments
+    assert api_client.get("/documents/doc_missing").status_code == 404
+    assert api_client.get("/documents/doc_missing/chunks").status_code == 404
+    assert api_client.delete("/documents/doc_missing").status_code == 404
+    assert api_client.get("/datasets/ds_missing").status_code == 404
+    assert (
+        api_client.post(
+            "/datasets/ds_missing/questions",
+            json={"question_text": "Q?", "relevant_chunk_ids": [], "answerability": "unanswerable"},
+        ).status_code
+        == 404
+    )
+    assert api_client.get("/experiments/exp_missing").status_code == 404
+    assert (
+        api_client.post(
+            "/experiments/run",
+            json={"dataset_id": "ds_missing", "retrieval_strategy": "vector"},
+        ).status_code
+        == 404
+    )
+
+
+def test_phase8_503_model_and_database_error_handling(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Model/store failures and SQLAlchemyError must return structured 503 JSON responses."""
+    from sqlalchemy.exc import OperationalError
+
+    from backend.app.services.embedding_service import EmbeddingError
+    from backend.app.services.reranking_service import RerankingError
+    from backend.app.services.vector_store import VectorStoreError
+
+    # Upload one valid doc first
+    up = api_client.post(
+        "/documents/upload",
+        files={"file": ("rules.txt", b"Placement eligibility requires 7.0 CGPA.", "text/plain")},
+    )
+    assert up.status_code == 201
+
+    # 1. EmbeddingError -> 503
+    embedder = app.dependency_overrides[get_embedding_service]()
+    monkeypatch.setattr(
+        embedder,
+        "embed_query",
+        lambda _q: (_ for _ in ()).throw(EmbeddingError("embedder down")),
+    )
+    emb_err_resp = api_client.post(
+        "/retrieval/search",
+        json={"query": "placement", "strategy": "vector"},
+    )
+    assert emb_err_resp.status_code == 503
+    assert "embedder down" in emb_err_resp.json()["detail"]
+
+    # 2. VectorStoreError -> 503
+    monkeypatch.undo()
+    store = app.dependency_overrides[get_vector_store]()
+    monkeypatch.setattr(
+        store,
+        "search",
+        lambda **_kw: (_ for _ in ()).throw(VectorStoreError("chroma down")),
+    )
+    vec_err_resp = api_client.post(
+        "/retrieval/vector",
+        json={"query": "placement", "top_k": 2},
+    )
+    assert vec_err_resp.status_code == 503
+    assert "chroma down" in vec_err_resp.json()["detail"]
+
+    # 3. RerankingError -> 503
+    monkeypatch.undo()
+    reranker = app.dependency_overrides[get_reranking_service]()
+    monkeypatch.setattr(
+        reranker,
+        "rerank",
+        lambda **_kw: (_ for _ in ()).throw(RerankingError("reranker down")),
+    )
+    rr_err_resp = api_client.post(
+        "/retrieval/rerank",
+        json={"query": "placement", "strategy": "bm25", "rerank": True},
+    )
+    assert rr_err_resp.status_code == 503
+    assert "reranker down" in rr_err_resp.json()["detail"]
+
+    # 4. SQLAlchemyError -> 503 database_error
+    monkeypatch.undo()
+    from backend.app.services import document_service
+
+    monkeypatch.setattr(
+        document_service,
+        "list_documents",
+        lambda _db: (_ for _ in ()).throw(OperationalError("SELECT 1", {}, Exception("locked"))),
+    )
+    db_err_resp = api_client.get("/documents")
+    assert db_err_resp.status_code == 503
+    assert db_err_resp.json()["error"] == "database_error"
+
+
+def test_phase8_experiment_error_cases_and_restart_persistence(tmp_path: Path) -> None:
+    """Experiments reject empty corpus/unlabeled datasets and remain inspectable after restart."""
+    db_path = tmp_path / "persist.db"
+    upload_dir = tmp_path / "uploads"
+    datasets_dir = tmp_path / "datasets"
+    experiments_dir = tmp_path / "experiments"
+    chroma_dir = tmp_path / "chroma"
+
+    test_settings = Settings(
+        database_url=f"sqlite:///{db_path}",
+        upload_directory=str(upload_dir),
+        datasets_directory=str(datasets_dir),
+        experiments_directory=str(experiments_dir),
+        vector_database_path=str(chroma_dir),
+        chroma_collection_name="persist_test",
+    )
+    test_settings.ensure_directories()
+
+    fake_embedder = EmbeddingService(model_name="persist-embedder", model=_KeywordEmbeddingModel())
+    fake_reranker = RerankingService(model_name="persist-reranker", model=_KeywordRerankerModel())
+
+    def _make_client() -> tuple[TestClient, object]:
+        engine = create_engine(
+            test_settings.database_url,
+            connect_args={"check_same_thread": False},
+        )
+        SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+        Base.metadata.create_all(bind=engine)
+        store = VectorStore(
+            persist_directory=chroma_dir,
+            collection_name=test_settings.chroma_collection_name,
+        )
+        bm25 = BM25Service()
+
+        def _db() -> Generator[Session, None, None]:
+            session = SessionLocal()
+            try:
+                yield session
+            finally:
+                session.close()
+
+        app.dependency_overrides[get_db] = _db
+        app.dependency_overrides[get_settings] = lambda: test_settings
+        app.dependency_overrides[get_embedding_service] = lambda: fake_embedder
+        app.dependency_overrides[get_vector_store] = lambda: store
+        app.dependency_overrides[get_bm25_service] = lambda: bm25
+        app.dependency_overrides[get_reranking_service] = lambda: fake_reranker
+        return TestClient(app), engine
+
+    # Session 1: Create unanswerable-only dataset, reject empty corpus/unlabeled, then run valid exp
+    client1, engine1 = _make_client()
+    try:
+        with client1:
+            ds_id = client1.post("/datasets", json={"dataset_name": "Restart DS"}).json()[
+                "dataset_id"
+            ]
+            client1.post(
+                f"/datasets/{ds_id}/questions",
+                json={
+                    "question_text": "Unanswerable only?",
+                    "relevant_chunk_ids": [],
+                    "answerability": "unanswerable",
+                },
+            )
+            # Empty corpus -> 400
+            assert (
+                client1.post(
+                    "/experiments/run",
+                    json={"dataset_id": ds_id, "retrieval_strategy": "vector"},
+                ).status_code
+                == 400
+            )
+
+            up = client1.post(
+                "/documents/upload",
+                files={"file": ("policy.txt", b"Placement requires 7.0 CGPA.", "text/plain")},
+            )
+            cid = client1.get(f"/documents/{up.json()['document_id']}/chunks").json()["chunks"][0][
+                "chunk_id"
+            ]
+
+            # Unlabeled-only dataset -> 400
+            assert (
+                client1.post(
+                    "/experiments/run",
+                    json={"dataset_id": ds_id, "retrieval_strategy": "vector"},
+                ).status_code
+                == 400
+            )
+
+            # Add labeled question and run RRF experiment
+            client1.post(
+                f"/datasets/{ds_id}/questions",
+                json={"question_text": "What CGPA?", "relevant_chunk_ids": [cid]},
+            )
+            exp_resp = client1.post(
+                "/experiments/run",
+                json={
+                    "dataset_id": ds_id,
+                    "retrieval_strategy": " RRF ",
+                    "top_k": 2,
+                    "rrf_constant": 50,
+                },
+            )
+            assert exp_resp.status_code == 201
+            exp_id = exp_resp.json()["experiment_id"]
+    finally:
+        app.dependency_overrides.clear()
+        engine1.dispose()  # type: ignore[attr-defined]
+
+    # Session 2 (simulated restart): Experiment & traces must remain inspectable
+    client2, engine2 = _make_client()
+    try:
+        with client2:
+            listed = client2.get("/experiments")
+            assert listed.status_code == 200
+            assert listed.json()["total"] == 1
+            detail = client2.get(f"/experiments/{exp_id}")
+            assert detail.status_code == 200
+            assert detail.json()["rrf_constant"] == 50
+            assert len(detail.json()["question_results"]) == 2
+    finally:
+        app.dependency_overrides.clear()
+        engine2.dispose()  # type: ignore[attr-defined]
 
 

@@ -2,12 +2,14 @@
 
 import logging
 import sys
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.app.api import datasets, documents, experiments, generation, retrieval
 from backend.app.api.dependencies import get_bm25_service
@@ -32,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(fastapi_app: FastAPI):
+async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     """Initialize storage directories, database tables, and BM25 index on startup."""
     logger.info("Starting %s backend...", settings.app_name)
     settings.ensure_directories()
@@ -82,6 +84,21 @@ async def validation_exception_handler(
     return JSONResponse(
         status_code=422,
         content={"error": "validation_error", "detail": jsonable_encoder(exc.errors())},
+    )
+
+
+@app.exception_handler(SQLAlchemyError)
+async def sqlalchemy_exception_handler(
+    _request: Request, exc: SQLAlchemyError
+) -> JSONResponse:
+    """Log database errors and return a safe 503 JSON response."""
+    logger.exception("Database operation failed: %s", exc)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "database_error",
+            "detail": "A database error occurred while processing the request.",
+        },
     )
 
 

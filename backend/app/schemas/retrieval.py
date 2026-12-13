@@ -13,6 +13,14 @@ def _validate_non_empty_query(value: str) -> str:
     return stripped
 
 
+def _normalize_strategy(value: str) -> str:
+    """Normalize and reject blank retrieval strategy names."""
+    stripped = value.strip().lower()
+    if not stripped:
+        raise ValueError("strategy must not be empty or whitespace-only.")
+    return stripped
+
+
 class RetrievalResult(BaseModel):
     """Single retrieved passage with score, rank, and preserved source metadata."""
 
@@ -83,6 +91,12 @@ class SearchRequest(BaseModel):
         """Reject empty or whitespace-only search queries."""
         return _validate_non_empty_query(value)
 
+    @field_validator("strategy")
+    @classmethod
+    def normalize_strategy(cls, value: str) -> str:
+        """Normalize and reject blank strategy names."""
+        return _normalize_strategy(value)
+
     @model_validator(mode="after")
     def validate_weights_not_both_zero(self) -> "SearchRequest":
         """Reject explicit weights when both dense_weight and bm25_weight are zero."""
@@ -124,6 +138,12 @@ class RerankRequest(BaseModel):
     def validate_non_empty_query(cls, value: str) -> str:
         """Reject empty or whitespace-only search queries."""
         return _validate_non_empty_query(value)
+
+    @field_validator("strategy")
+    @classmethod
+    def normalize_strategy(cls, value: str) -> str:
+        """Normalize and reject blank strategy names."""
+        return _normalize_strategy(value)
 
     @model_validator(mode="after")
     def validate_weights_not_both_zero(self) -> "RerankRequest":

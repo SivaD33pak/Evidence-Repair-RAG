@@ -24,6 +24,7 @@ from backend.app.config import get_settings  # noqa: E402
 from backend.app.database import SessionLocal, init_db  # noqa: E402
 from backend.app.models.dataset import Dataset  # noqa: E402
 from backend.app.models.document import Document  # noqa: E402
+from backend.app.models.experiment import Experiment  # noqa: E402
 from backend.app.services import dataset_service, document_service  # noqa: E402
 from backend.app.services.embedding_service import EmbeddingService  # noqa: E402
 from backend.app.services.vector_store import VectorStore  # noqa: E402
@@ -89,32 +90,81 @@ DEMO_QUESTIONS: list[dict[str, object]] = [
             "What minimum CGPA and workshop attendance are required for Tier-1 placement?"
         ),
         "evidence_markers": ["minimum cumulative CGPA of 7.0"],
+        "expected_answer": (
+            "A minimum cumulative CGPA of 7.0 with zero active backlogs and 85% attendance "
+            "across technical workshops and mock interview sessions."
+        ),
+        "answerability": "answerable",
+        "failure_category": "none",
+        "question_type": "factual",
     },
     {
         "question_text": (
             "What is the policy code for Campus Placement Eligibility and the PPO rule?"
         ),
         "evidence_markers": ["Policy Code: PLC-2026", "Pre-Placement Offer (PPO)"],
+        "expected_answer": (
+            "The policy code is PLC-2026. Students accepting a PPO must submit the signed offer "
+            "letter to the Training and Placement Cell within seven working days."
+        ),
+        "answerability": "answerable",
+        "failure_category": "none",
+        "question_type": "multi_part",
     },
     {
         "question_text": (
             "How many books can undergraduate students borrow and what is the overdue fine?"
         ),
         "evidence_markers": ["up to 5 physical books", "Overdue fines are 5 INR"],
+        "expected_answer": (
+            "Undergraduate students may borrow up to 5 physical books for 14 calendar days, and "
+            "the overdue fine is 5 INR per book per day."
+        ),
+        "answerability": "answerable",
+        "failure_category": "none",
+        "question_type": "multi_part",
     },
     {
         "question_text": "What is the deadline and grant ID for the Merit-Cum-Means scholarship?",
         "evidence_markers": ["Grant ID: MCM-884"],
+        "expected_answer": (
+            "The application deadline is October 15 each academic year and the grant ID is MCM-884."
+        ),
+        "answerability": "answerable",
+        "failure_category": "none",
+        "question_type": "factual",
     },
     {
         "question_text": "How are scholarship stipends disbursed and what is required for renewal?",
         "evidence_markers": ["two equal semester installments"],
+        "expected_answer": (
+            "Stipends are disbursed directly to the registered bank account in two equal semester "
+            "installments; renewal requires 80% classroom attendance and no disciplinary warnings."
+        ),
+        "answerability": "answerable",
+        "failure_category": "none",
+        "question_type": "multi_part",
     },
     {
         "question_text": (
             "When do hostel gates close on weekdays and what are the quiet study hours?"
         ),
         "evidence_markers": ["10:00 PM on weekdays", "Quiet study hours are enforced"],
+        "expected_answer": (
+            "Main hostel gates close at 10:00 PM on weekdays, and quiet study hours are enforced "
+            "from 10:30 PM to 6:00 AM daily."
+        ),
+        "answerability": "answerable",
+        "failure_category": "none",
+        "question_type": "multi_part",
+    },
+    {
+        "question_text": "What is the campus shuttle bus fare to the city airport?",
+        "evidence_markers": [],
+        "expected_answer": None,
+        "answerability": "unanswerable",
+        "failure_category": "potentially_unavailable",
+        "question_type": "unanswerable",
     },
 ]
 
@@ -194,6 +244,14 @@ def seed_standalone(reset: bool = False) -> None:
                     "Pass --reset to recreate it."
                 )
                 return
+            linked_experiments = list(
+                db.scalars(
+                    select(Experiment).where(Experiment.dataset_id == existing_ds.id)
+                ).all()
+            )
+            for exp in linked_experiments:
+                db.delete(exp)
+            db.flush()
             db.delete(existing_ds)
             db.commit()
 
@@ -234,18 +292,35 @@ def seed_standalone(reset: bool = False) -> None:
         for item in DEMO_QUESTIONS:
             question_text = str(item["question_text"])
             markers = [str(m) for m in item["evidence_markers"]]  # type: ignore[attr-defined]
-            relevant_ids = _resolve_relevant_chunk_ids(all_chunk_pairs, markers)
+            answerability = str(item.get("answerability", "answerable"))
+            failure_category = str(item.get("failure_category", "none"))
+            raw_expected = item.get("expected_answer")
+            expected_answer = str(raw_expected) if raw_expected is not None else None
+            raw_qtype = item.get("question_type")
+            question_type = str(raw_qtype) if raw_qtype is not None else None
+
+            relevant_ids = (
+                _resolve_relevant_chunk_ids(all_chunk_pairs, markers) if markers else []
+            )
             question = dataset_service.add_question(
                 db=db,
                 dataset_id=dataset.id,
                 question_text=question_text,
                 relevant_chunk_ids=relevant_ids,
+                expected_answer=expected_answer,
+                answerability=answerability,
+                failure_category=failure_category,
+                question_type=question_type,
             )
             snapshot_questions.append(
                 {
                     "question_id": question.id,
                     "question_text": question.question_text,
                     "relevant_chunk_ids": list(question.relevant_chunk_ids),
+                    "expected_answer": question.expected_answer,
+                    "answerability": question.answerability,
+                    "failure_category": question.failure_category,
+                    "question_type": question.question_type,
                 }
             )
 
@@ -316,12 +391,25 @@ def seed_via_api(api_url: str) -> None:
         for item in DEMO_QUESTIONS:
             question_text = str(item["question_text"])
             markers = [str(m) for m in item["evidence_markers"]]  # type: ignore[attr-defined]
-            relevant_ids = _resolve_relevant_chunk_ids(all_chunk_pairs, markers)
+            answerability = str(item.get("answerability", "answerable"))
+            failure_category = str(item.get("failure_category", "none"))
+            raw_expected = item.get("expected_answer")
+            expected_answer = str(raw_expected) if raw_expected is not None else None
+            raw_qtype = item.get("question_type")
+            question_type = str(raw_qtype) if raw_qtype is not None else None
+
+            relevant_ids = (
+                _resolve_relevant_chunk_ids(all_chunk_pairs, markers) if markers else []
+            )
             q_resp = client.post(
                 f"/datasets/{dataset['dataset_id']}/questions",
                 json={
                     "question_text": question_text,
                     "relevant_chunk_ids": relevant_ids,
+                    "expected_answer": expected_answer,
+                    "answerability": answerability,
+                    "failure_category": failure_category,
+                    "question_type": question_type,
                 },
             )
             q_resp.raise_for_status()
@@ -331,6 +419,10 @@ def seed_via_api(api_url: str) -> None:
                     "question_id": q_body["question_id"],
                     "question_text": q_body["question_text"],
                     "relevant_chunk_ids": q_body["relevant_chunk_ids"],
+                    "expected_answer": q_body.get("expected_answer"),
+                    "answerability": q_body.get("answerability"),
+                    "failure_category": q_body.get("failure_category"),
+                    "question_type": q_body.get("question_type"),
                 }
             )
 

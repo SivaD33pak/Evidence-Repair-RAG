@@ -2,10 +2,10 @@
 
 import logging
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-import fitz
+import pymupdf
 
 from backend.app.services.chunking_service import TextSegment
 
@@ -36,7 +36,8 @@ def sanitize_filename(filename: str | None) -> str:
     if not filename or not filename.strip():
         raise UnsupportedFileError("Uploaded file must have a valid filename.")
 
-    base_name = Path(filename).name.strip()
+    normalized_raw = filename.replace("\\", "/")
+    base_name = PurePosixPath(normalized_raw).name.strip()
     if not base_name or base_name in {".", ".."}:
         raise UnsupportedFileError("Uploaded file must have a valid filename.")
 
@@ -103,7 +104,7 @@ def extract_text_segments(file_path: Path, file_type: str) -> tuple[list[TextSeg
         segments: list[TextSegment] = []
         try:
             pdf_bytes = file_path.read_bytes()
-            with fitz.open(stream=pdf_bytes, filetype="pdf") as pdf_doc:
+            with pymupdf.open(stream=pdf_bytes, filetype="pdf") as pdf_doc:
                 page_count = len(pdf_doc)
                 for page_number, page in enumerate(pdf_doc, start=1):
                     page_text = page.get_text("text")

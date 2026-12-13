@@ -3,6 +3,7 @@
 import sqlite3
 from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
@@ -16,7 +17,7 @@ class Base(DeclarativeBase):
 
 
 @event.listens_for(Engine, "connect")
-def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+def _enable_sqlite_foreign_keys(dbapi_connection: Any, _connection_record: Any) -> None:
     """Ensure SQLite enforces foreign key constraints on every connection."""
     if isinstance(dbapi_connection, sqlite3.Connection):
         cursor = dbapi_connection.cursor()
@@ -24,7 +25,7 @@ def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
         cursor.close()
 
 
-def _build_engine():
+def _build_engine() -> Engine:
     """Create the SQLAlchemy engine using the configured DATABASE_URL."""
     db_url = settings.database_url
     connect_args: dict[str, object] = {}
@@ -101,5 +102,8 @@ def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
