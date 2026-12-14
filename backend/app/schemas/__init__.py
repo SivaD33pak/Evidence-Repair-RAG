@@ -16,6 +16,12 @@ from backend.app.schemas.agentic import (
     WorkflowSummary,
     WorkflowTraceResponse,
 )
+from backend.app.schemas.budget import (
+    BudgetDecision,
+    BudgetState,
+    BudgetSummary,
+    UsageRecord,
+)
 from backend.app.schemas.chunk import ChunkResponse
 from backend.app.schemas.dataset import (
     Answerability,
@@ -94,6 +100,9 @@ __all__ = [
     "AgenticAnswerRequest",
     "AgenticAnswerResponse",
     "Answerability",
+    "BudgetDecision",
+    "BudgetState",
+    "BudgetSummary",
     "ChunkResponse",
     "DatasetCreate",
     "DatasetDetailResponse",
@@ -142,6 +151,7 @@ __all__ = [
     "SearchResponse",
     "SourceCitation",
     "StopReason",
+    "UsageRecord",
     "VectorSearchRequest",
     "VectorSearchResponse",
     "VerificationDecision",

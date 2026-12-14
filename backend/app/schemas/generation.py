@@ -69,3 +69,5 @@ class GenerationResponse(BaseModel):
     reranker_model: str | None = None
     error_message: str | None = None
     notice: str | None = None
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)

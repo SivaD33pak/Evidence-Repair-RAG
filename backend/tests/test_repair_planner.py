@@ -207,3 +207,59 @@ def test_planner_llm_assisted_and_fallback_on_invalid_or_attempted_action() -> N
     assert fb_plan.selected_action == RepairActionType.QUERY_REWRITING
     assert fb_plan.planner_method == "rule_based"
     assert fb_plan.fallback_used is True
+
+
+def test_planner_prefers_lower_cost_repairs_and_respects_budget_limits() -> None:
+    """Planner prefers cheaper targeted actions over decomposition and enforces limits."""
+    # When primary_failure is not multi_part_question and recommended_actions contains
+    # expensive query_decomposition alongside a lower-cost targeted action, prefer lower cost.
+    diag = _diagnosis(
+        FailureCategory.POTENTIALLY_UNAVAILABLE,
+        recommended=[RepairActionType.QUERY_DECOMPOSITION, RepairActionType.STRATEGY_SWITCH],
+    )
+    plan = plan_repair(
+        "What is the hostel policy?",
+        diag,
+        _inspection(),
+        {
+            "strategy": "hybrid",
+            "top_k": 5,
+            "attempted_actions": ["broader_retrieval"],
+        },
+    )
+    assert plan.selected_action == RepairActionType.STRATEGY_SWITCH
+
+    # When decomposition budget is exhausted (remaining_decomposition_calls == 0),
+    # multi_part_question falls back to lower-cost candidate_pool_expansion.
+    multi_diag = _diagnosis(FailureCategory.MULTI_PART_QUESTION)
+    budget_plan = plan_repair(
+        "What is the CGPA and curfew?",
+        multi_diag,
+        _inspection(),
+        {
+            "strategy": "hybrid",
+            "top_k": 3,
+            "budget_state": {
+                "max_decomposition_calls": 1,
+                "decomposition_calls": 1,
+            },
+        },
+    )
+    assert budget_plan.selected_action == RepairActionType.CANDIDATE_POOL_EXPANSION
+
+    # When candidate chunk budget is exhausted, planner raises blocked_by_budget=True.
+    with pytest.raises(NoRepairActionAvailableError) as exc_info:
+        plan_repair(
+            "What is the CGPA and curfew?",
+            multi_diag,
+            _inspection(),
+            {
+                "strategy": "hybrid",
+                "top_k": 3,
+                "budget_state": {
+                    "max_candidate_chunks": 5,
+                    "retrieved_candidate_count": 5,
+                },
+            },
+        )
+    assert exc_info.value.blocked_by_budget is True

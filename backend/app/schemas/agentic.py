@@ -9,7 +9,6 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    computed_field,
     field_validator,
     model_validator,
 )
@@ -21,6 +20,7 @@ from backend.app.config import (
     validate_hybrid_weights,
     validate_repair_planner_mode,
 )
+from backend.app.schemas.budget import BudgetState
 from backend.app.schemas.diagnosis import DiagnosisMode, DiagnosisPolicy, FailureDiagnosis
 from backend.app.schemas.evidence import EvidenceInspectionResult, InspectionMode
 from backend.app.schemas.generation import SourceCitation
@@ -124,28 +124,8 @@ def validate_workflow_transition(
     return target
 
 
-class MinimalBudgetState(BaseModel):
-    """Phase 12 hard execution bounds and observed call counters (expanded in Phase 14)."""
-
-    max_repair_attempts: int = Field(ge=1)
-    max_llm_calls: int = Field(ge=1)
-    repair_attempts_used: int = Field(default=0, ge=0)
-    llm_calls_used: int = Field(default=0, ge=0)
-    retrieval_calls_used: int = Field(default=0, ge=0)
-    reranking_calls_used: int = Field(default=0, ge=0)
-    total_duration_ms: float = Field(default=0.0, ge=0.0)
-
-    @computed_field
-    @property
-    def remaining_attempts(self) -> int:
-        """Return remaining repair attempts allowed under the hard limit."""
-        return max(0, self.max_repair_attempts - self.repair_attempts_used)
-
-    @computed_field
-    @property
-    def remaining_llm_calls(self) -> int:
-        """Return remaining Ollama LLM calls allowed under the hard limit."""
-        return max(0, self.max_llm_calls - self.llm_calls_used)
+# Backward-compatible alias for Phase 12/13 callers/imports (upgraded to BudgetState).
+MinimalBudgetState = BudgetState
 
 
 # Backward-compatible alias for Phase 12 callers/imports (upgraded to VerificationResult).
@@ -180,7 +160,7 @@ class WorkflowState(BaseModel):
     current_iteration: int = Field(default=0, ge=0)
     maximum_iterations: int = Field(ge=1)
     workflow_status: WorkflowStatus = WorkflowStatus.STARTED
-    budget_state: MinimalBudgetState
+    budget_state: BudgetState
     stop_reason: StopReason | None = None
 
     # Runtime retrieval context shared cleanly with RepairPlanner & RepairExecutor

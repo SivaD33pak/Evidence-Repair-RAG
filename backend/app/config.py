@@ -155,9 +155,19 @@ class Settings(BaseSettings):
     repair_max_subquestion_chars: int = 200
     repair_broader_top_k: int = 20
 
-    # Phase 12: Agentic orchestration minimal hard limits (expanded in Phase 14)
+    # Phase 12 & 14: Agentic orchestration hard limits & budget weights
     max_repair_attempts: int = 3
     max_llm_calls: int = 6
+    max_query_rewrites: int = 2
+    max_decomposition_calls: int = 1
+    max_candidate_chunks: int = 80
+    max_workflow_duration_seconds: float = 180.0
+    max_context_tokens: int = 4096
+    max_generation_tokens: int = 1024
+    budget_retrieval_weight: float = 0.25
+    budget_reranking_weight: float = 0.50
+    budget_llm_weight: float = 1.00
+    budget_token_weight: float = 0.001
     agentic_cross_strategy_probes: bool = True
 
     # Phase 13: Evidence verification & stopping rules (starting defaults; tune on validation data)
@@ -240,6 +250,26 @@ class Settings(BaseSettings):
             raise ValueError("MAX_REPAIR_ATTEMPTS must be >= 1.")
         if self.max_llm_calls < 1:
             raise ValueError("MAX_LLM_CALLS must be >= 1.")
+        if self.max_query_rewrites < 0:
+            raise ValueError("MAX_QUERY_REWRITES must be >= 0.")
+        if self.max_decomposition_calls < 0:
+            raise ValueError("MAX_DECOMPOSITION_CALLS must be >= 0.")
+        if self.max_candidate_chunks < 1:
+            raise ValueError("MAX_CANDIDATE_CHUNKS must be >= 1.")
+        if self.max_workflow_duration_seconds <= 0.0:
+            raise ValueError("MAX_WORKFLOW_DURATION_SECONDS must be > 0.")
+        if self.max_context_tokens < 1:
+            raise ValueError("MAX_CONTEXT_TOKENS must be >= 1.")
+        if self.max_generation_tokens < 1:
+            raise ValueError("MAX_GENERATION_TOKENS must be >= 1.")
+        for weight_name, weight_val in (
+            ("BUDGET_RETRIEVAL_WEIGHT", self.budget_retrieval_weight),
+            ("BUDGET_RERANKING_WEIGHT", self.budget_reranking_weight),
+            ("BUDGET_LLM_WEIGHT", self.budget_llm_weight),
+            ("BUDGET_TOKEN_WEIGHT", self.budget_token_weight),
+        ):
+            if weight_val < 0.0:
+                raise ValueError(f"{weight_name} must be >= 0.0, got {weight_val}.")
         if self.max_consecutive_no_improvement < 1:
             raise ValueError("MAX_CONSECUTIVE_NO_IMPROVEMENT must be >= 1.")
         if not 0.0 <= self.verification_min_improvement_delta <= 1.0:

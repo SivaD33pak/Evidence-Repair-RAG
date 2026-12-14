@@ -30,6 +30,7 @@ from backend.app.schemas.diagnosis import (
 from backend.app.schemas.evidence import EvidenceInspectionResult
 from backend.app.schemas.retrieval import RetrievalResult
 from backend.app.services.bm25_service import tokenize
+from backend.app.services.budget_controller import extract_ollama_token_usage
 from backend.app.services.evidence_inspector import (
     extract_content_tokens,
     extract_json_object,
@@ -608,7 +609,7 @@ class FailureDiagnoser:
         inspection_result: EvidenceInspectionResult,
         signals: dict[str, Any],
         rule_outcome: _RuleDiagnosisOutcome,
-    ) -> _LLMDiagnosisPayload:
+    ) -> tuple[_LLMDiagnosisPayload, int | None, int | None]:
         """Stage B: query Ollama for structured JSON failure diagnosis."""
         passage_blocks: list[str] = []
         for idx, chunk in enumerate(retrieved_chunks[:8], start=1):
@@ -696,7 +697,8 @@ class FailureDiagnoser:
 
         try:
             parsed = json.loads(extract_json_object(content_text))
-            return _LLMDiagnosisPayload.model_validate(parsed)
+            in_tok, out_tok = extract_ollama_token_usage(raw_json)
+            return _LLMDiagnosisPayload.model_validate(parsed), in_tok, out_tok
         except (ValueError, ValidationError) as exc:
             raise OllamaDiagnosisError(
                 f"Ollama returned invalid diagnosis JSON schema: {exc}"
@@ -712,6 +714,8 @@ class FailureDiagnoser:
         fallback_reason: str | None,
         retrieved_chunks: list[RetrievalResult],
         signals: dict[str, Any],
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
     ) -> FailureDiagnosis:
         """Stage C: combine Stage A and optional Stage B transparently via policy."""
         stage_a = rule_outcome.diagnosis
@@ -781,6 +785,8 @@ class FailureDiagnoser:
             "valid_referenced_chunk_ids": valid_refs,
             "hallucinated_chunk_ids_stripped": hallucinated_refs,
             "explanation": llm_payload.explanation.strip(),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
         }
         if disagreed:
             enriched_signals["disagreement_details"] = (
@@ -896,7 +902,7 @@ class FailureDiagnoser:
             )
 
         try:
-            llm_payload = self._call_ollama_diagnosis(
+            llm_payload, in_tok, out_tok = self._call_ollama_diagnosis(
                 clean_query, retrieved_chunks, inspection_result, signals, rule_outcome
             )
             return self._apply_policy(
@@ -907,6 +913,8 @@ class FailureDiagnoser:
                 fallback_reason=None,
                 retrieved_chunks=retrieved_chunks,
                 signals=signals,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
             )
         except OllamaDiagnosisError as exc:
             logger.warning("LLM failure diagnosis failed; falling back to Stage A: %s", exc)

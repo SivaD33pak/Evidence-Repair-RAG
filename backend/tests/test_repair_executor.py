@@ -453,3 +453,47 @@ def test_execute_broader_retrieval(tmp_path: Path) -> None:
         assert len(res.retrieved_chunks) >= 2
     finally:
         db.close()
+
+
+def test_execute_repair_honors_workflow_reranked_and_records_tokens(tmp_path: Path) -> None:
+    """RepairExecutor honors WorkflowState.reranked=True, counts reranks, and extracts tokens."""
+    retrieval_service, db = _build_test_retrieval(tmp_path)
+    try:
+        def _rewrite_with_tokens(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "llama3.2",
+                    "prompt_eval_count": 88,
+                    "eval_count": 19,
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "primary_rewrite": "scholarship stipend CGPA",
+                                "alternatives": [],
+                                "rationale": "Match indexed terms.",
+                            }
+                        )
+                    },
+                },
+            )
+
+        executor = RepairExecutor(
+            retrieval_service=retrieval_service,
+            db=db,
+            http_client=httpx.Client(transport=httpx.MockTransport(_rewrite_with_tokens)),
+        )
+        res = executor.execute_repair(
+            query="financial allowance",
+            repair_plan=_plan(RepairActionType.QUERY_REWRITING),
+            workflow_state={"current_strategy": "hybrid", "top_k": 2, "reranked": True},
+        )
+        assert res.success is True
+        assert res.retrieved_chunks[0].reranked is True
+        assert res.usage_counts["reranking_calls"] == 1
+        assert res.usage_counts["retrieval_calls"] == 1
+        assert res.usage_counts["llm_calls"] == 1
+        assert res.input_tokens == 88
+        assert res.output_tokens == 19
+    finally:
+        db.close()

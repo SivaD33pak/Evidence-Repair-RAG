@@ -36,6 +36,8 @@ class EvidenceInspectionResult(BaseModel):
     fallback_reason: str | None = None
     model_name: str | None = None
     prompt_version: str | None = None
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
 
 
 class EvidenceInspectRequest(BaseModel):

@@ -16,10 +16,15 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from backend.app.config import get_settings, validate_repair_planner_mode
+from backend.app.config import Settings, get_settings, validate_repair_planner_mode
+from backend.app.schemas.budget import BudgetState
 from backend.app.schemas.diagnosis import FailureCategory, FailureDiagnosis, RepairActionType
 from backend.app.schemas.evidence import EvidenceInspectionResult
 from backend.app.schemas.repair import RepairPlan, RepairPlannerMode
+from backend.app.services.budget_controller import (
+    BudgetController,
+    extract_ollama_token_usage,
+)
 from backend.app.services.evidence_inspector import extract_json_object
 
 logger = logging.getLogger(__name__)
@@ -63,18 +68,6 @@ _POLICY_ACTION_PREFERENCES: dict[FailureCategory, tuple[RepairActionType, ...]] 
     ),
 }
 
-# Relative internal cost estimates (never real currency; aligned with Phase 14 weights).
-_ACTION_ESTIMATED_COSTS: dict[RepairActionType, float] = {
-    RepairActionType.ADJACENT_CHUNK_RETRIEVAL: 0.5,
-    RepairActionType.RERANKING: 1.0,
-    RepairActionType.CANDIDATE_POOL_EXPANSION: 1.0,
-    RepairActionType.STRATEGY_SWITCH: 1.2,
-    RepairActionType.BROADER_RETRIEVAL: 1.5,
-    RepairActionType.QUERY_EXPANSION: 1.5,
-    RepairActionType.QUERY_REWRITING: 2.5,
-    RepairActionType.QUERY_DECOMPOSITION: 3.5,
-}
-
 _LLM_DEPENDENT_ACTIONS: frozenset[RepairActionType] = frozenset(
     {RepairActionType.QUERY_REWRITING}
 )
@@ -96,6 +89,10 @@ REPAIR_PLANNER_SYSTEM_PROMPT = (
 
 class NoRepairActionAvailableError(ValueError):
     """Raised when no eligible, unattempted repair action remains within constraints."""
+
+    def __init__(self, message: str, *, blocked_by_budget: bool = False) -> None:
+        super().__init__(message)
+        self.blocked_by_budget = blocked_by_budget
 
 
 class OllamaRepairPlanError(Exception):
@@ -121,6 +118,7 @@ class _WorkflowPlannerContext:
     has_current_chunks: bool
     remaining_attempts: int | None
     remaining_llm_calls: int | None
+    budget_state: BudgetState | None = None
 
 
 def _read_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -251,6 +249,59 @@ def _extract_workflow_context(
         if isinstance(max_iter, int) and isinstance(cur_iter, int):
             remaining_attempts = max(0, max_iter - cur_iter)
 
+    resolved_budget: BudgetState | None = None
+    if isinstance(budget_state, BudgetState):
+        resolved_budget = budget_state
+    elif isinstance(budget_state, Mapping) or isinstance(remaining_budget, Mapping):
+        raw_map: Mapping[str, Any] = (
+            budget_state if isinstance(budget_state, Mapping) else remaining_budget
+        )
+        settings = get_settings()
+        base = BudgetState(
+            max_repair_attempts=int(
+                raw_map.get("max_repair_attempts", settings.max_repair_attempts)
+            ),
+            max_llm_calls=int(raw_map.get("max_llm_calls", settings.max_llm_calls)),
+            max_query_rewrites=int(
+                raw_map.get("max_query_rewrites", settings.max_query_rewrites)
+            ),
+            max_decomposition_calls=int(
+                raw_map.get("max_decomposition_calls", settings.max_decomposition_calls)
+            ),
+            max_candidate_chunks=int(
+                raw_map.get("max_candidate_chunks", settings.max_candidate_chunks)
+            ),
+            max_workflow_duration_seconds=float(
+                raw_map.get(
+                    "max_workflow_duration_seconds",
+                    settings.max_workflow_duration_seconds,
+                )
+            ),
+            max_context_tokens=int(
+                raw_map.get("max_context_tokens", settings.max_context_tokens)
+            ),
+            max_generation_tokens=int(
+                raw_map.get("max_generation_tokens", settings.max_generation_tokens)
+            ),
+        )
+        if "repair_attempts" in raw_map:
+            base.repair_attempts = int(raw_map["repair_attempts"])
+        elif "remaining_attempts" in raw_map:
+            rem = int(raw_map["remaining_attempts"])
+            base.repair_attempts = max(0, base.max_repair_attempts - rem)
+        if "llm_calls" in raw_map:
+            base.llm_calls = int(raw_map["llm_calls"])
+        elif "remaining_llm_calls" in raw_map:
+            rem_llm = int(raw_map["remaining_llm_calls"])
+            base.llm_calls = max(0, base.max_llm_calls - rem_llm)
+        if "query_rewriting_calls" in raw_map:
+            base.query_rewriting_calls = int(raw_map["query_rewriting_calls"])
+        if "decomposition_calls" in raw_map:
+            base.decomposition_calls = int(raw_map["decomposition_calls"])
+        if "retrieved_candidate_count" in raw_map:
+            base.retrieved_candidate_count = int(raw_map["retrieved_candidate_count"])
+        resolved_budget = base
+
     return _WorkflowPlannerContext(
         attempted_actions=attempted,
         current_strategy=current_strategy,
@@ -259,6 +310,7 @@ def _extract_workflow_context(
         has_current_chunks=has_current_chunks,
         remaining_attempts=remaining_attempts,
         remaining_llm_calls=remaining_llm_calls,
+        budget_state=resolved_budget,
     )
 
 
@@ -294,6 +346,7 @@ class RepairPlanner:
         timeout_seconds: float | None = None,
         planner_mode: RepairPlannerMode | None = None,
         http_client: httpx.Client | None = None,
+        budget_controller: BudgetController | None = None,
     ) -> None:
         settings = get_settings()
         self.ollama_base_url = (
@@ -308,6 +361,7 @@ class RepairPlanner:
         raw_mode = settings.repair_planner_mode if planner_mode is None else planner_mode
         self.planner_mode: RepairPlannerMode = validate_repair_planner_mode(raw_mode)  # type: ignore[assignment]
         self._http_client = http_client
+        self._budget_controller = budget_controller or BudgetController(settings=settings)
 
     def _ordered_candidates(
         self,
@@ -341,33 +395,75 @@ class RepairPlanner:
             if action not in ordered:
                 ordered.append(action)
 
+        # Secondary/recommended actions are cost-sorted so lower-cost targeted repairs
+        # are preferred over expensive multi-call query_decomposition when equally valid.
+        secondary_pool: list[RepairActionType] = []
         for action in diagnosis.recommended_actions:
-            if action not in ordered:
-                ordered.append(action)
+            if action not in ordered and action not in secondary_pool:
+                secondary_pool.append(action)
 
         for secondary in diagnosis.secondary_failures:
             for action in _POLICY_ACTION_PREFERENCES[secondary]:
-                if action not in ordered:
-                    ordered.append(action)
+                if action not in ordered and action not in secondary_pool:
+                    secondary_pool.append(action)
 
         for fallback_action in (
             RepairActionType.CANDIDATE_POOL_EXPANSION,
             RepairActionType.STRATEGY_SWITCH,
             RepairActionType.BROADER_RETRIEVAL,
         ):
-            if fallback_action not in ordered:
-                ordered.append(fallback_action)
+            if fallback_action not in ordered and fallback_action not in secondary_pool:
+                secondary_pool.append(fallback_action)
 
+        secondary_pool.sort(
+            key=lambda act: self._budget_controller.estimate_action_cost(
+                act.value,
+                use_rerank=ctx.reranked,
+            )
+        )
+        ordered.extend(secondary_pool)
         return ordered
+
+    def _estimate_candidate_chunks(
+        self,
+        action: RepairActionType,
+        params: Mapping[str, Any],
+        ctx: _WorkflowPlannerContext,
+    ) -> int:
+        """Estimate candidate chunks requested by ``action`` for pre-flight budget check."""
+        if action in (
+            RepairActionType.CANDIDATE_POOL_EXPANSION,
+            RepairActionType.BROADER_RETRIEVAL,
+        ):
+            return int(params.get("expanded_top_k") or ctx.current_top_k)
+        if action == RepairActionType.QUERY_DECOMPOSITION:
+            subq = int(params.get("max_subquestions") or 1)
+            per_k = int(params.get("top_k_per_subquestion") or ctx.current_top_k)
+            return max(1, subq) * max(1, per_k)
+        if action in (
+            RepairActionType.QUERY_REWRITING,
+            RepairActionType.QUERY_EXPANSION,
+            RepairActionType.STRATEGY_SWITCH,
+        ):
+            return ctx.current_top_k
+        return 0
 
     def _filter_eligible_actions(
         self,
         candidates: list[RepairActionType],
+        diagnosis: FailureDiagnosis,
+        inspection_result: EvidenceInspectionResult,
         ctx: _WorkflowPlannerContext,
-        settings: Any,
-    ) -> list[RepairActionType]:
-        """Filter out already-attempted, structurally infeasible, or budget-blocked actions."""
+        settings: Settings,
+    ) -> tuple[list[RepairActionType], bool]:
+        """Filter out attempted, infeasible, or budget-blocked actions.
+
+        Returns ``(eligible_actions, had_structurally_available_actions)``.
+        """
+        structurally_available: list[RepairActionType] = []
         eligible: list[RepairActionType] = []
+        controller = self._budget_controller
+
         for action in candidates:
             if action in ctx.attempted_actions:
                 continue
@@ -378,15 +474,39 @@ class RepairPlanner:
                 and not settings.repair_llm_enabled
             ):
                 continue
+
+            structurally_available.append(action)
+
             if (
                 action in _LLM_DEPENDENT_ACTIONS
                 and ctx.remaining_llm_calls is not None
                 and ctx.remaining_llm_calls <= 0
             ):
                 continue
+
+            if ctx.budget_state is not None:
+                params = self._build_action_parameters(
+                    action, diagnosis, inspection_result, ctx, settings
+                )
+                if (
+                    action == RepairActionType.QUERY_DECOMPOSITION
+                    and ctx.budget_state.remaining_llm_calls <= 0
+                ):
+                    params["use_llm"] = False
+                req_chunks = self._estimate_candidate_chunks(action, params, ctx)
+                decision = controller.can_execute(
+                    action.value,
+                    ctx.budget_state,
+                    action_parameters=params,
+                    candidate_chunks_requested=req_chunks,
+                    use_rerank=ctx.reranked,
+                )
+                if not decision.allowed:
+                    continue
+
             eligible.append(action)
 
-        return eligible
+        return eligible, bool(structurally_available)
 
     def _build_action_parameters(
         self,
@@ -523,7 +643,7 @@ class RepairPlanner:
         diagnosis: FailureDiagnosis,
         inspection_result: EvidenceInspectionResult,
         eligible_actions: list[RepairActionType],
-    ) -> _LLMRepairPlanPayload:
+    ) -> tuple[_LLMRepairPlanPayload, int | None, int | None]:
         """Optionally ask Ollama to pick among unused eligible actions."""
         endpoint = f"{self.ollama_base_url}/api/chat"
         prompt_context = {
@@ -594,7 +714,8 @@ class RepairPlanner:
                 f"Ollama selected ineligible or already-attempted action "
                 f"'{validated.selected_action.value}'."
             )
-        return validated
+        in_tok, out_tok = extract_ollama_token_usage(raw_json)
+        return validated, in_tok, out_tok
 
     def plan_repair(
         self,
@@ -624,14 +745,23 @@ class RepairPlanner:
         )
         if ctx.remaining_attempts is not None and ctx.remaining_attempts <= 0:
             raise NoRepairActionAvailableError(
-                "No repair attempts remaining in workflow budget."
+                "No repair attempts remaining in workflow budget.",
+                blocked_by_budget=True,
             )
 
         ordered = self._ordered_candidates(diagnosis, ctx)
-        eligible = self._filter_eligible_actions(ordered, ctx, settings)
+        eligible, had_structural = self._filter_eligible_actions(
+            ordered, diagnosis, inspection_result, ctx, settings
+        )
         if not eligible:
+            if had_structural:
+                raise NoRepairActionAvailableError(
+                    "All remaining repair actions are blocked by workflow budget limits.",
+                    blocked_by_budget=True,
+                )
             raise NoRepairActionAvailableError(
-                "All eligible repair actions have already been attempted or are blocked."
+                "All eligible repair actions have already been attempted or are blocked.",
+                blocked_by_budget=False,
             )
 
         selected_action = eligible[0]
@@ -639,6 +769,8 @@ class RepairPlanner:
         fallback_used = False
         fallback_reason: str | None = None
         llm_override: _LLMRepairPlanPayload | None = None
+        in_tok: int | None = None
+        out_tok: int | None = None
 
         if active_mode in ("llm_assisted", "combined"):
             if ctx.remaining_llm_calls is not None and ctx.remaining_llm_calls <= 0:
@@ -646,7 +778,7 @@ class RepairPlanner:
                 fallback_reason = "No LLM calls remaining in budget; used rule-based policy."
             else:
                 try:
-                    llm_override = self._call_ollama_plan(
+                    llm_override, in_tok, out_tok = self._call_ollama_plan(
                         clean_query, diagnosis, inspection_result, eligible
                     )
                     selected_action = llm_override.selected_action
@@ -668,15 +800,23 @@ class RepairPlanner:
             if llm_override.expected_improvement.strip():
                 expected_improvement = llm_override.expected_improvement.strip()
 
+        estimated_cost = self._budget_controller.estimate_action_cost(
+            selected_action.value,
+            action_parameters=params,
+            use_rerank=ctx.reranked,
+        )
+
         return RepairPlan(
             selected_action=selected_action,
             action_parameters=params,
             reason=reason,
             expected_improvement=expected_improvement,
-            estimated_cost=_ACTION_ESTIMATED_COSTS[selected_action],
+            estimated_cost=estimated_cost,
             planner_method=planner_method,
             fallback_used=fallback_used,
             fallback_reason=fallback_reason,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
         )
 
 

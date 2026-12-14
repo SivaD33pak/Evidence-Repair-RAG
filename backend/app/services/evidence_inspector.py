@@ -21,6 +21,7 @@ from backend.app.config import get_settings, validate_evidence_inspection_mode
 from backend.app.schemas.evidence import EvidenceInspectionResult, InspectionMode
 from backend.app.schemas.retrieval import RetrievalResult
 from backend.app.services.bm25_service import tokenize
+from backend.app.services.budget_controller import extract_ollama_token_usage
 
 logger = logging.getLogger(__name__)
 
@@ -734,7 +735,7 @@ class EvidenceInspector:
         self,
         query: str,
         retrieved_chunks: list[RetrievalResult],
-    ) -> tuple[_LLMEvidencePayload, str]:
+    ) -> tuple[_LLMEvidencePayload, str, int | None, int | None]:
         """Query Ollama for structured JSON evidence sufficiency assessment."""
         passage_blocks: list[str] = []
         for idx, chunk in enumerate(retrieved_chunks, start=1):
@@ -808,7 +809,8 @@ class EvidenceInspector:
                 (raw_json.get("model") if isinstance(raw_json, dict) else None)
                 or self.ollama_model
             )
-            return _LLMEvidencePayload.model_validate(parsed), model_used
+            in_tok, out_tok = extract_ollama_token_usage(raw_json)
+            return _LLMEvidencePayload.model_validate(parsed), model_used, in_tok, out_tok
         except (ValueError, ValidationError) as exc:
             raise OllamaInspectionError(
                 f"Ollama returned invalid inspection JSON schema: {exc}"
@@ -822,7 +824,9 @@ class EvidenceInspector:
     ) -> tuple[EvidenceInspectionResult, bool]:
         """Run LLM inspection, returning (result, used_fallback)."""
         try:
-            llm_payload, model_used = self._call_ollama_inspection(query, retrieved_chunks)
+            llm_payload, model_used, in_tok, out_tok = self._call_ollama_inspection(
+                query, retrieved_chunks
+            )
         except OllamaInspectionError as exc:
             logger.warning("LLM evidence inspection failed; falling back to heuristic: %s", exc)
             fallback_result = heuristic_result.model_copy(
@@ -880,6 +884,8 @@ class EvidenceInspector:
                 quality_issues=quality_issues,
                 model_name=model_used,
                 prompt_version=EVIDENCE_INSPECTOR_PROMPT_VERSION,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
             ),
             False,
         )
@@ -969,6 +975,8 @@ class EvidenceInspector:
             quality_issues=quality_issues,
             model_name=llm.model_name,
             prompt_version=llm.prompt_version,
+            input_tokens=llm.input_tokens,
+            output_tokens=llm.output_tokens,
         )
 
     def inspect_evidence(

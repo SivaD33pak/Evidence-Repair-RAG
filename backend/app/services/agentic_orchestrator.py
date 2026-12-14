@@ -8,6 +8,7 @@ and persists complete chronological traces to SQLite via WorkflowLogger.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from collections.abc import Callable
@@ -20,11 +21,11 @@ from backend.app.config import Settings, get_settings
 from backend.app.schemas.agentic import (
     AgenticAnswerRequest,
     AgenticAnswerResponse,
-    MinimalBudgetState,
     RepairAttemptRecord,
     WorkflowState,
     WorkflowStatus,
 )
+from backend.app.schemas.budget import BudgetState, UsageRecord
 from backend.app.schemas.diagnosis import RepairActionType
 from backend.app.schemas.evidence import EvidenceInspectionResult, InspectionMode
 from backend.app.schemas.generation import GenerationResponse, SourceCitation
@@ -35,6 +36,7 @@ from backend.app.schemas.verification import (
     StopReason,
     VerificationResult,
 )
+from backend.app.services.budget_controller import BudgetController
 from backend.app.services.diagnostic_probes import collect_read_only_diagnostic_context
 from backend.app.services.evidence_inspector import EvidenceInspector
 from backend.app.services.evidence_verifier import EvidenceVerifier
@@ -146,6 +148,7 @@ class AgenticOrchestrator:
         settings: Settings | None = None,
         evidence_verifier: EvidenceVerifier | None = None,
         verifier: VerifierFn | None = None,
+        budget_controller: BudgetController | None = None,
     ) -> None:
         self.retrieval_service = retrieval_service
         self.generation_service = generation_service
@@ -156,25 +159,40 @@ class AgenticOrchestrator:
         self.db = db
         self.settings = get_settings() if settings is None else settings
         self.logger_service = WorkflowLogger(db)
+        self.budget_controller = budget_controller or BudgetController(settings=self.settings)
         self.evidence_verifier = evidence_verifier or EvidenceVerifier(
             settings=self.settings,
             evidence_inspector=self.evidence_inspector,
         )
         self._verifier: VerifierFn = verifier or self.evidence_verifier.verify_repair
 
+    @staticmethod
+    def _elapsed_seconds(workflow_started: float) -> float:
+        """Return non-negative wall-clock elapsed seconds since workflow start."""
+        return round(max(0.0, time.perf_counter() - workflow_started), 4)
+
     def _safe_inspection_mode(
         self,
         requested_mode: InspectionMode | None,
-        budget: MinimalBudgetState,
+        budget: BudgetState,
+        *,
+        action_name: str = "inspect_evidence_llm",
+        elapsed_seconds: float = 0.0,
     ) -> tuple[InspectionMode, bool]:
-        """Resolve inspection mode while respecting MAX_LLM_CALLS."""
+        """Resolve inspection mode while consulting BudgetController before LLM calls."""
         target: InspectionMode = (
             requested_mode
             if requested_mode is not None
             else self.evidence_inspector.inspection_mode
         )
-        if target in ("llm", "combined") and budget.remaining_llm_calls <= 0:
-            return "heuristic", True
+        if target in ("llm", "combined"):
+            decision = self.budget_controller.can_execute(
+                action_name,
+                budget,
+                elapsed_seconds=elapsed_seconds,
+            )
+            if not decision.allowed:
+                return "heuristic", True
         return target, False
 
     def _record_step(
@@ -221,10 +239,7 @@ class AgenticOrchestrator:
         default_k = self.settings.final_top_k if use_rerank else self.settings.default_top_k
         resolved_top_k = request.top_k if request.top_k is not None else default_k
 
-        budget_state = MinimalBudgetState(
-            max_repair_attempts=self.settings.max_repair_attempts,
-            max_llm_calls=self.settings.max_llm_calls,
-        )
+        budget_state = self.budget_controller.create_initial_state()
         workflow_id = f"wf_{uuid4().hex[:12]}"
         state = WorkflowState(
             workflow_id=workflow_id,
@@ -255,6 +270,12 @@ class AgenticOrchestrator:
             "planner_mode": request.planner_mode or self.repair_planner.planner_mode,
             "max_repair_attempts": self.settings.max_repair_attempts,
             "max_llm_calls": self.settings.max_llm_calls,
+            "max_query_rewrites": self.settings.max_query_rewrites,
+            "max_decomposition_calls": self.settings.max_decomposition_calls,
+            "max_candidate_chunks": self.settings.max_candidate_chunks,
+            "max_workflow_duration_seconds": self.settings.max_workflow_duration_seconds,
+            "max_context_tokens": self.settings.max_context_tokens,
+            "max_generation_tokens": self.settings.max_generation_tokens,
             "max_consecutive_no_improvement": self.settings.max_consecutive_no_improvement,
         }
 
@@ -288,19 +309,36 @@ class AgenticOrchestrator:
             active_step_name = "initial_retrieval"
             active_step_t0 = time.perf_counter()
             state.transition_to(WorkflowStatus.RETRIEVING)
-            initial_chunks = self.retrieval_service.search(
-                query=state.original_query,
-                strategy=state.current_strategy,
-                top_k=state.top_k,
-                rerank=state.reranked,
-                initial_top_k=state.initial_top_k,
-                dense_weight=state.dense_weight,
-                bm25_weight=state.bm25_weight,
-                rrf_constant=state.rrf_constant,
+            init_budget = self.budget_controller.can_execute(
+                "initial_retrieval",
+                budget_state,
+                candidate_chunks_requested=state.top_k,
+                elapsed_seconds=self._elapsed_seconds(workflow_started),
+                use_rerank=state.reranked,
             )
-            budget_state.retrieval_calls_used += 1
-            if state.reranked:
-                budget_state.reranking_calls_used += 1
+            if init_budget.allowed:
+                initial_chunks = self.retrieval_service.search(
+                    query=state.original_query,
+                    strategy=state.current_strategy,
+                    top_k=state.top_k,
+                    rerank=state.reranked,
+                    initial_top_k=state.initial_top_k,
+                    dense_weight=state.dense_weight,
+                    bm25_weight=state.bm25_weight,
+                    rrf_constant=state.rrf_constant,
+                )
+                self.budget_controller.record_usage(
+                    "initial_retrieval",
+                    UsageRecord(
+                        retrieval_calls=1,
+                        reranking_calls=1 if state.reranked else 0,
+                        retrieved_candidate_count=len(initial_chunks),
+                    ),
+                    budget_state,
+                )
+            else:
+                initial_chunks = []
+                stop_reason = "budget_exhausted"
 
             state.initial_results = list(initial_chunks)
             state.current_results = list(initial_chunks)
@@ -308,7 +346,7 @@ class AgenticOrchestrator:
                 workflow_id=workflow_id,
                 step_counter=step_counter,
                 step_name="initial_retrieval",
-                status="completed",
+                status="completed" if init_budget.allowed else "denied",
                 input_payload={
                     "query": state.original_query,
                     "strategy": state.current_strategy,
@@ -318,6 +356,8 @@ class AgenticOrchestrator:
                 output_payload={
                     "retrieved_count": len(initial_chunks),
                     "chunk_ids": [c.chunk_id for c in initial_chunks],
+                    "budget_allowed": init_budget.allowed,
+                    "budget_reason": init_budget.reason,
                 },
                 started_perf=active_step_t0,
             )
@@ -327,15 +367,29 @@ class AgenticOrchestrator:
             active_step_t0 = time.perf_counter()
             state.transition_to(WorkflowStatus.INSPECTING)
             eff_insp_mode, insp_downgraded = self._safe_inspection_mode(
-                request.inspection_mode, budget_state
+                request.inspection_mode,
+                budget_state,
+                action_name="inspect_evidence_llm",
+                elapsed_seconds=self._elapsed_seconds(workflow_started),
             )
             initial_inspection = self.evidence_inspector.inspect_evidence(
                 query=state.original_query,
                 retrieved_chunks=state.current_results,
                 mode=eff_insp_mode,
             )
-            if eff_insp_mode in ("llm", "combined") and state.current_results:
-                budget_state.llm_calls_used += 1
+            insp_llm_used = (
+                1 if (eff_insp_mode in ("llm", "combined") and state.current_results) else 0
+            )
+            self.budget_controller.record_usage(
+                "inspect_evidence",
+                UsageRecord(
+                    inspection_calls=1,
+                    llm_calls=insp_llm_used,
+                    input_tokens=initial_inspection.input_tokens if insp_llm_used else None,
+                    output_tokens=initial_inspection.output_tokens if insp_llm_used else None,
+                ),
+                budget_state,
+            )
 
             state.inspection_history.append(initial_inspection)
             state.accepted_chunk_ids = list(initial_inspection.supporting_chunk_ids)
@@ -360,9 +414,13 @@ class AgenticOrchestrator:
                 started_perf=active_step_t0,
             )
 
-            # Steps 4-9: Targeted Repair Loop (only if insufficient and repair enabled)
+            # Steps 4-9: Targeted Repair Loop (only if insufficient, repair enabled)
             latest_inspection = initial_inspection
-            if not latest_inspection.is_sufficient and request.enable_repair:
+            if (
+                not latest_inspection.is_sufficient
+                and request.enable_repair
+                and stop_reason is None
+            ):
                 needs_diagnosis = True
                 consecutive_no_improvement = 0
                 while True:
@@ -374,29 +432,53 @@ class AgenticOrchestrator:
 
                         diag_context: dict[str, Any] | None = None
                         if self.settings.agentic_cross_strategy_probes:
-                            diag_context, probe_calls = collect_read_only_diagnostic_context(
-                                query=state.original_query,
-                                strategy=state.current_strategy,
-                                resolved_top_k=state.top_k,
-                                retrieved_chunks=state.current_results,
-                                original_chunk_ids=[c.chunk_id for c in state.current_results],
-                                retrieval_service=self.retrieval_service,
-                                db=self.db,
-                                settings=self.settings,
-                                dense_weight=state.dense_weight,
-                                bm25_weight=state.bm25_weight,
-                                rrf_constant=state.rrf_constant,
+                            probe_decision = self.budget_controller.can_execute(
+                                "diagnostic_probes",
+                                budget_state,
+                                elapsed_seconds=self._elapsed_seconds(workflow_started),
                             )
-                            budget_state.retrieval_calls_used += probe_calls
+                            if probe_decision.allowed:
+                                diag_context, probe_calls = collect_read_only_diagnostic_context(
+                                    query=state.original_query,
+                                    strategy=state.current_strategy,
+                                    resolved_top_k=state.top_k,
+                                    retrieved_chunks=state.current_results,
+                                    original_chunk_ids=[c.chunk_id for c in state.current_results],
+                                    retrieval_service=self.retrieval_service,
+                                    db=self.db,
+                                    settings=self.settings,
+                                    dense_weight=state.dense_weight,
+                                    bm25_weight=state.bm25_weight,
+                                    rrf_constant=state.rrf_constant,
+                                )
+                                probe_candidates = int(
+                                    (diag_context or {}).get("probe_candidate_count", 0)
+                                )
+                                self.budget_controller.record_usage(
+                                    "diagnostic_probes",
+                                    UsageRecord(
+                                        retrieval_calls=probe_calls,
+                                        retrieved_candidate_count=probe_candidates,
+                                    ),
+                                    budget_state,
+                                )
+                            else:
+                                diag_context = {
+                                    "cross_strategy_probed": False,
+                                    "probe_skipped_reason": probe_decision.reason,
+                                }
 
                         diag_mode = (
                             request.diagnosis_mode or self.failure_diagnoser.diagnosis_mode
                         )
-                        if (
-                            diag_mode in ("llm_assisted", "combined")
-                            and budget_state.remaining_llm_calls <= 0
-                        ):
-                            diag_mode = "rule_based"
+                        if diag_mode in ("llm_assisted", "combined"):
+                            diag_llm_decision = self.budget_controller.can_execute(
+                                "diagnose_failure_llm",
+                                budget_state,
+                                elapsed_seconds=self._elapsed_seconds(workflow_started),
+                            )
+                            if not diag_llm_decision.allowed:
+                                diag_mode = "rule_based"
 
                         diagnosis = self.failure_diagnoser.diagnose_failure(
                             query=state.original_query,
@@ -410,7 +492,15 @@ class AgenticOrchestrator:
                             "stage_b_llm_diagnosis", {}
                         )
                         if isinstance(stage_b, dict) and stage_b.get("attempted"):
-                            budget_state.llm_calls_used += 1
+                            self.budget_controller.record_usage(
+                                "diagnose_failure",
+                                UsageRecord(
+                                    llm_calls=1,
+                                    input_tokens=stage_b.get("input_tokens"),
+                                    output_tokens=stage_b.get("output_tokens"),
+                                ),
+                                budget_state,
+                            )
 
                         state.diagnosis_history.append(diagnosis)
                         self._record_step(
@@ -437,11 +527,14 @@ class AgenticOrchestrator:
                     active_step_t0 = time.perf_counter()
                     state.transition_to(WorkflowStatus.PLANNING)
                     plan_mode = request.planner_mode or self.repair_planner.planner_mode
-                    if (
-                        plan_mode in ("llm_assisted", "combined")
-                        and budget_state.remaining_llm_calls <= 0
-                    ):
-                        plan_mode = "rule_based"
+                    if plan_mode in ("llm_assisted", "combined"):
+                        plan_llm_decision = self.budget_controller.can_execute(
+                            "plan_repair_llm",
+                            budget_state,
+                            elapsed_seconds=self._elapsed_seconds(workflow_started),
+                        )
+                        if not plan_llm_decision.allowed:
+                            plan_mode = "rule_based"
 
                     try:
                         repair_plan = self.repair_planner.plan_repair(
@@ -463,24 +556,33 @@ class AgenticOrchestrator:
                             output_payload={"reason": str(exc)},
                             started_perf=active_step_t0,
                         )
-                        if budget_state.remaining_attempts <= 0:
+                        if getattr(exc, "blocked_by_budget", False):
+                            stop_reason = "budget_exhausted"
+                        elif budget_state.remaining_attempts <= 0:
                             stop_reason = "max_repair_attempts_reached"
                         else:
                             stop_reason = "no_valid_action"
                         break
 
-                    if (
+                    plan_llm_attempted = (
                         plan_mode in ("llm_assisted", "combined")
                         and not repair_plan.fallback_used
-                    ):
-                        budget_state.llm_calls_used += 1
-                    elif (
+                    ) or (
                         plan_mode in ("llm_assisted", "combined")
                         and repair_plan.fallback_used
-                        and repair_plan.fallback_reason
+                        and repair_plan.fallback_reason is not None
                         and "No LLM calls remaining" not in repair_plan.fallback_reason
-                    ):
-                        budget_state.llm_calls_used += 1
+                    )
+                    if plan_llm_attempted:
+                        self.budget_controller.record_usage(
+                            "plan_repair",
+                            UsageRecord(
+                                llm_calls=1,
+                                input_tokens=repair_plan.input_tokens,
+                                output_tokens=repair_plan.output_tokens,
+                            ),
+                            budget_state,
+                        )
 
                     # Defense-in-depth duplicate action guard
                     attempted_actions = {
@@ -518,24 +620,48 @@ class AgenticOrchestrator:
                         started_perf=active_step_t0,
                     )
 
-                    # Step 6: Hard-Limit Budget Validation
+                    # Step 6: Comprehensive BudgetController Validation
                     active_step_name = "budget_check"
                     active_step_t0 = time.perf_counter()
-                    denied_reason: str | None = None
-                    if budget_state.remaining_attempts <= 0:
-                        denied_reason = (
-                            f"MAX_REPAIR_ATTEMPTS ({budget_state.max_repair_attempts}) reached."
-                        )
-                    elif (
-                        repair_plan.selected_action == RepairActionType.QUERY_REWRITING
+                    check_params = dict(repair_plan.action_parameters or {})
+
+                    # Enforce LLM cap on query_decomposition by falling back to deterministic split
+                    if (
+                        repair_plan.selected_action == RepairActionType.QUERY_DECOMPOSITION
                         and budget_state.remaining_llm_calls <= 0
                     ):
-                        denied_reason = (
-                            f"MAX_LLM_CALLS ({budget_state.max_llm_calls}) reached for "
-                            "query_rewriting."
+                        check_params["use_llm"] = False
+                        repair_plan = repair_plan.model_copy(
+                            update={"action_parameters": check_params}
                         )
 
-                    if denied_reason is not None:
+                    req_chunks = 0
+                    if repair_plan.selected_action in (
+                        RepairActionType.CANDIDATE_POOL_EXPANSION,
+                        RepairActionType.BROADER_RETRIEVAL,
+                    ):
+                        req_chunks = int(check_params.get("expanded_top_k") or state.top_k)
+                    elif repair_plan.selected_action == RepairActionType.QUERY_DECOMPOSITION:
+                        subq = int(check_params.get("max_subquestions") or 1)
+                        per_k = int(check_params.get("top_k_per_subquestion") or state.top_k)
+                        req_chunks = max(1, subq) * max(1, per_k)
+                    elif repair_plan.selected_action in (
+                        RepairActionType.QUERY_REWRITING,
+                        RepairActionType.QUERY_EXPANSION,
+                        RepairActionType.STRATEGY_SWITCH,
+                    ):
+                        req_chunks = state.top_k
+
+                    budget_decision = self.budget_controller.can_execute(
+                        repair_plan.selected_action.value,
+                        budget_state,
+                        action_parameters=check_params,
+                        candidate_chunks_requested=req_chunks,
+                        elapsed_seconds=self._elapsed_seconds(workflow_started),
+                        use_rerank=state.reranked,
+                    )
+
+                    if not budget_decision.allowed:
                         self._record_step(
                             workflow_id=workflow_id,
                             step_counter=step_counter,
@@ -546,22 +672,11 @@ class AgenticOrchestrator:
                                 "remaining_attempts": budget_state.remaining_attempts,
                                 "remaining_llm_calls": budget_state.remaining_llm_calls,
                             },
-                            output_payload={"allowed": False, "reason": denied_reason},
+                            output_payload=budget_decision.model_dump(mode="json"),
                             started_perf=active_step_t0,
                         )
                         stop_reason = "budget_exhausted"
                         break
-
-                    # Enforce LLM cap on query_decomposition by falling back to deterministic split
-                    if (
-                        repair_plan.selected_action == RepairActionType.QUERY_DECOMPOSITION
-                        and budget_state.remaining_llm_calls <= 0
-                    ):
-                        updated_params = dict(repair_plan.action_parameters)
-                        updated_params["use_llm"] = False
-                        repair_plan = repair_plan.model_copy(
-                            update={"action_parameters": updated_params}
-                        )
 
                     self._record_step(
                         workflow_id=workflow_id,
@@ -569,11 +684,7 @@ class AgenticOrchestrator:
                         step_name="budget_check",
                         status="allowed",
                         input_payload={"selected_action": repair_plan.selected_action.value},
-                        output_payload={
-                            "allowed": True,
-                            "remaining_attempts": budget_state.remaining_attempts,
-                            "remaining_llm_calls": budget_state.remaining_llm_calls,
-                        },
+                        output_payload=budget_decision.model_dump(mode="json"),
                         started_perf=active_step_t0,
                     )
 
@@ -583,7 +694,6 @@ class AgenticOrchestrator:
                     active_step_t0 = time.perf_counter()
                     state.transition_to(WorkflowStatus.EXECUTING_REPAIR)
                     state.current_iteration += 1
-                    budget_state.repair_attempts_used += 1
                     prev_query = state.current_query
 
                     exec_result: RepairExecutionResult = self.repair_executor.execute_repair(
@@ -592,9 +702,33 @@ class AgenticOrchestrator:
                         workflow_state=state,
                     )
                     usage = exec_result.usage_counts or {}
-                    budget_state.retrieval_calls_used += int(usage.get("retrieval_calls", 0))
-                    budget_state.reranking_calls_used += int(usage.get("reranking_calls", 0))
-                    budget_state.llm_calls_used += int(usage.get("llm_calls", 0))
+                    cand_used = int(
+                        usage.get("raw_candidate_count", len(exec_result.retrieved_chunks))
+                    )
+                    self.budget_controller.record_usage(
+                        repair_plan.selected_action.value,
+                        UsageRecord(
+                            repair_attempts=1,
+                            retrieval_calls=int(usage.get("retrieval_calls", 0)),
+                            reranking_calls=int(usage.get("reranking_calls", 0)),
+                            llm_calls=int(usage.get("llm_calls", 0)),
+                            query_rewriting_calls=(
+                                1
+                                if repair_plan.selected_action == RepairActionType.QUERY_REWRITING
+                                else 0
+                            ),
+                            decomposition_calls=(
+                                1
+                                if repair_plan.selected_action
+                                == RepairActionType.QUERY_DECOMPOSITION
+                                else 0
+                            ),
+                            retrieved_candidate_count=cand_used,
+                            input_tokens=exec_result.input_tokens,
+                            output_tokens=exec_result.output_tokens,
+                        ),
+                        budget_state,
+                    )
                     if exec_result.query_used:
                         state.current_query = exec_result.query_used
 
@@ -625,15 +759,31 @@ class AgenticOrchestrator:
 
                     if exec_result.success and exec_result.retrieved_chunks:
                         ver_mode, _ = self._safe_inspection_mode(
-                            request.inspection_mode, budget_state
+                            request.inspection_mode,
+                            budget_state,
+                            action_name="verify_evidence_llm",
+                            elapsed_seconds=self._elapsed_seconds(workflow_started),
                         )
                         repaired_inspection = self.evidence_inspector.inspect_evidence(
                             query=state.original_query,
                             retrieved_chunks=exec_result.retrieved_chunks,
                             mode=ver_mode,
                         )
-                        if ver_mode in ("llm", "combined"):
-                            budget_state.llm_calls_used += 1
+                        ver_llm_used = 1 if ver_mode in ("llm", "combined") else 0
+                        self.budget_controller.record_usage(
+                            "verify_evidence_inspection",
+                            UsageRecord(
+                                inspection_calls=1,
+                                llm_calls=ver_llm_used,
+                                input_tokens=(
+                                    repaired_inspection.input_tokens if ver_llm_used else None
+                                ),
+                                output_tokens=(
+                                    repaired_inspection.output_tokens if ver_llm_used else None
+                                ),
+                            ),
+                            budget_state,
+                        )
                     else:
                         repaired_inspection = EvidenceInspectionResult(
                             is_sufficient=False,
@@ -653,6 +803,11 @@ class AgenticOrchestrator:
                         exec_result.retrieved_chunks,
                         latest_inspection,
                         repaired_inspection,
+                    )
+                    self.budget_controller.record_usage(
+                        "verify_evidence",
+                        UsageRecord(verification_calls=1),
+                        budget_state,
                     )
                     state.verification_history.append(verification)
 
@@ -737,15 +892,40 @@ class AgenticOrchestrator:
             state.transition_to(WorkflowStatus.GENERATING)
 
             if latest_inspection.is_sufficient and state.current_results:
-                allow_llm_gen = budget_state.remaining_llm_calls > 0
+                gen_decision = self.budget_controller.can_execute(
+                    "generate_answer_llm",
+                    budget_state,
+                    elapsed_seconds=self._elapsed_seconds(workflow_started),
+                )
+                allow_llm_gen = gen_decision.allowed
+                remaining_gen_tokens = (
+                    budget_state.remaining_generation_tokens if allow_llm_gen else None
+                )
+                gen_kwargs: dict[str, Any] = {
+                    "query": state.original_query,
+                    "retrieval_results": state.current_results,
+                    "use_extractive_fallback": request.use_extractive_fallback,
+                    "allow_llm": allow_llm_gen,
+                }
+                gen_sig = inspect.signature(self.generation_service.generate_from_evidence)
+                if "max_generation_tokens" in gen_sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in gen_sig.parameters.values()
+                ):
+                    gen_kwargs["max_generation_tokens"] = remaining_gen_tokens
                 gen_resp: GenerationResponse = self.generation_service.generate_from_evidence(
-                    query=state.original_query,
-                    retrieval_results=state.current_results,
-                    use_extractive_fallback=request.use_extractive_fallback,
-                    allow_llm=allow_llm_gen,
+                    **gen_kwargs
                 )
                 if allow_llm_gen and state.current_results:
-                    budget_state.llm_calls_used += 1
+                    self.budget_controller.record_usage(
+                        "generate_answer",
+                        UsageRecord(
+                            llm_calls=1,
+                            input_tokens=gen_resp.input_tokens,
+                            output_tokens=gen_resp.output_tokens,
+                        ),
+                        budget_state,
+                    )
 
                 final_answer = gen_resp.answer
                 citations = gen_resp.sources
@@ -808,9 +988,12 @@ class AgenticOrchestrator:
             # Step 11: Finalize & Persist Trace
             state.stop_reason = stop_reason
             state.transition_to(target_status)
-            total_duration_ms = round((time.perf_counter() - workflow_started) * 1000.0, 2)
-            budget_state.total_duration_ms = total_duration_ms
-            budget_summary = budget_state.model_dump(mode="json")
+            elapsed_seconds = self._elapsed_seconds(workflow_started)
+            total_duration_ms = round(elapsed_seconds * 1000.0, 2)
+            budget_summary = self.budget_controller.get_remaining_budget(
+                budget_state,
+                elapsed_seconds=elapsed_seconds,
+            ).model_dump(mode="json")
 
             self.logger_service.finalize_workflow(
                 workflow_id=workflow_id,
@@ -873,9 +1056,12 @@ class AgenticOrchestrator:
                 self.db.rollback()
                 logger.exception("Failed to log failure step for workflow %s", workflow_id)
 
-            total_duration_ms = round((time.perf_counter() - workflow_started) * 1000.0, 2)
-            budget_state.total_duration_ms = total_duration_ms
-            budget_summary = budget_state.model_dump(mode="json")
+            elapsed_seconds = self._elapsed_seconds(workflow_started)
+            total_duration_ms = round(elapsed_seconds * 1000.0, 2)
+            budget_summary = self.budget_controller.get_remaining_budget(
+                budget_state,
+                elapsed_seconds=elapsed_seconds,
+            ).model_dump(mode="json")
 
             try:
                 self.logger_service.finalize_workflow(

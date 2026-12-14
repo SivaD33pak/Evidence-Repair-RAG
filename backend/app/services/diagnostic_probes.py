@@ -41,6 +41,7 @@ def collect_read_only_diagnostic_context(
     probe_notes: list[str] = []
     original_id_set = set(original_chunk_ids)
     retrieval_calls = 0
+    probe_candidate_count = 0
 
     if strategy == "vector":
         try:
@@ -48,6 +49,7 @@ def collect_read_only_diagnostic_context(
                 query=query, strategy="bm25", top_k=resolved_top_k, rerank=False
             )
             retrieval_calls += 1
+            probe_candidate_count += len(bm25_hits)
             context["bm25_probe_count"] = len(bm25_hits)
         except (InvalidStrategyError, ValueError, EmbeddingError, VectorStoreError) as exc:
             probe_notes.append(f"bm25_probe_skipped: {exc}")
@@ -57,6 +59,7 @@ def collect_read_only_diagnostic_context(
                 query=query, strategy="vector", top_k=resolved_top_k, rerank=False
             )
             retrieval_calls += 1
+            probe_candidate_count += len(vector_hits)
             context["vector_probe_count"] = len(vector_hits)
         except (InvalidStrategyError, ValueError, EmbeddingError, VectorStoreError) as exc:
             probe_notes.append(f"vector_probe_skipped: {exc}")
@@ -67,6 +70,7 @@ def collect_read_only_diagnostic_context(
                     query=query, strategy=modality, top_k=resolved_top_k, rerank=False
                 )
                 retrieval_calls += 1
+                probe_candidate_count += len(hits)
                 context[key] = len(hits)
             except (InvalidStrategyError, ValueError, EmbeddingError, VectorStoreError) as exc:
                 probe_notes.append(f"{modality}_probe_skipped: {exc}")
@@ -87,6 +91,7 @@ def collect_read_only_diagnostic_context(
                 rrf_constant=rrf_constant,
             )
             retrieval_calls += 1
+            probe_candidate_count += len(expanded_hits)
             context["expanded_k_candidate_count"] = len(expanded_hits)
             query_content = extract_content_tokens(query)
             new_relevant_hits = []
@@ -121,4 +126,5 @@ def collect_read_only_diagnostic_context(
 
     if probe_notes:
         context["probe_notes"] = probe_notes
+    context["probe_candidate_count"] = probe_candidate_count
     return context, retrieval_calls

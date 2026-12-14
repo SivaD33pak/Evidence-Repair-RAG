@@ -11,6 +11,7 @@ from backend.app.config import Settings, get_settings
 from backend.app.database import get_db
 from backend.app.services.agentic_orchestrator import AgenticOrchestrator
 from backend.app.services.bm25_service import BM25Service
+from backend.app.services.budget_controller import BudgetController
 from backend.app.services.embedding_service import EmbeddingService
 from backend.app.services.evidence_inspector import EvidenceInspector
 from backend.app.services.evidence_verifier import EvidenceVerifier
@@ -169,15 +170,24 @@ def get_failure_diagnoser(
     )
 
 
+def get_budget_controller(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> BudgetController:
+    """Provide a Phase 14 BudgetController configured from application settings."""
+    return BudgetController(settings=settings)
+
+
 def get_repair_planner(
     settings: Annotated[Settings, Depends(get_settings)],
+    budget_controller: Annotated[BudgetController, Depends(get_budget_controller)],
 ) -> RepairPlanner:
-    """Provide a RepairPlanner configured with Phase 11 planner mode and Ollama."""
+    """Provide a RepairPlanner configured with Phase 11/14 mode, Ollama, and BudgetController."""
     return RepairPlanner(
         ollama_base_url=settings.ollama_base_url,
         ollama_model=settings.ollama_model,
         timeout_seconds=settings.ollama_timeout_seconds,
         planner_mode=settings.repair_planner_mode,  # type: ignore[arg-type]
+        budget_controller=budget_controller,
     )
 
 
@@ -213,10 +223,11 @@ def get_agentic_orchestrator(
     repair_planner: Annotated[RepairPlanner, Depends(get_repair_planner)],
     repair_executor: Annotated[RepairExecutor, Depends(get_repair_executor)],
     evidence_verifier: Annotated[EvidenceVerifier, Depends(get_evidence_verifier)],
+    budget_controller: Annotated[BudgetController, Depends(get_budget_controller)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AgenticOrchestrator:
-    """Provide a Phase 13 AgenticOrchestrator wired with all Mode B services."""
+    """Provide a Phase 14 AgenticOrchestrator wired with all Mode B services."""
     return AgenticOrchestrator(
         retrieval_service=retrieval_service,
         generation_service=generation_service,
@@ -225,6 +236,7 @@ def get_agentic_orchestrator(
         repair_planner=repair_planner,
         repair_executor=repair_executor,
         evidence_verifier=evidence_verifier,
+        budget_controller=budget_controller,
         db=db,
         settings=settings,
     )

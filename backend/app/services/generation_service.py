@@ -7,6 +7,7 @@ import httpx
 from backend.app.config import get_settings
 from backend.app.schemas.generation import GenerationResponse, SourceCitation
 from backend.app.schemas.retrieval import RetrievalResult
+from backend.app.services.budget_controller import extract_ollama_token_usage
 from backend.app.services.retrieval_service import RetrievalService
 
 logger = logging.getLogger(__name__)
@@ -134,10 +135,16 @@ class GenerationService:
         self.timeout_seconds = resolved_timeout
         self._http_client = http_client
 
-    def _call_ollama(self, system_prompt: str, user_prompt: str) -> tuple[str, str]:
-        """Send a chat completion request to local Ollama and return (answer, model_name)."""
+    def _call_ollama(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_generation_tokens: int | None = None,
+    ) -> tuple[str, str, int | None, int | None]:
+        """Send a chat completion request to local Ollama and return answer, model, tokens."""
         endpoint = f"{self.ollama_base_url}/api/chat"
-        request_payload = {
+        request_payload: dict[str, object] = {
             "model": self.ollama_model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -145,6 +152,8 @@ class GenerationService:
             ],
             "stream": False,
         }
+        if max_generation_tokens is not None and max_generation_tokens > 0:
+            request_payload["options"] = {"num_predict": int(max_generation_tokens)}
 
         try:
             if self._http_client is not None:
@@ -192,7 +201,8 @@ class GenerationService:
             raise OllamaUnavailableError("Ollama returned an empty answer.")
 
         model_used = str(payload.get("model") or self.ollama_model)
-        return answer_text, model_used
+        in_tok, out_tok = extract_ollama_token_usage(payload)
+        return answer_text, model_used, in_tok, out_tok
 
     def generate_from_evidence(
         self,
@@ -201,6 +211,7 @@ class GenerationService:
         *,
         use_extractive_fallback: bool = True,
         allow_llm: bool = True,
+        max_generation_tokens: int | None = None,
     ) -> GenerationResponse:
         """Generate a grounded answer from supplied retrieval_results via Ollama or fallback."""
         clean_query = query.strip() if query else ""
@@ -270,7 +281,11 @@ class GenerationService:
         system_prompt, user_prompt = build_rag_prompt(clean_query, retrieval_results)
 
         try:
-            answer_text, model_used = self._call_ollama(system_prompt, user_prompt)
+            answer_text, model_used, in_tok, out_tok = self._call_ollama(
+                system_prompt,
+                user_prompt,
+                max_generation_tokens=max_generation_tokens,
+            )
             return GenerationResponse(
                 query=clean_query,
                 answer=answer_text,
@@ -282,6 +297,8 @@ class GenerationService:
                 reranker_model=reranker_model,
                 error_message=None,
                 notice=None,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
             )
         except OllamaUnavailableError as exc:
             logger.warning("Ollama generation failed for query %r: %s", clean_query, exc)

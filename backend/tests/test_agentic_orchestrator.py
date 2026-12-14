@@ -643,3 +643,118 @@ def test_orchestrator_records_critical_errors_cleanly_in_sqlite(
     failed_step = next(s for s in steps if s.status == "failed")
     assert failed_step.error_message is not None
     assert "Simulated retrieval backend outage" in failed_step.error_message
+
+
+def test_orchestrator_budget_controller_enforces_chunk_duration_and_token_limits(
+    db_session: Session,
+) -> None:
+    """BudgetController enforces candidate, duration, and token limits and persists summary."""
+    partial_chunk = _chunk(
+        "c_cgpa",
+        "Placement eligibility requires a minimum cumulative CGPA of 7.5.",
+        score=0.82,
+    )
+    retrieval = _StubRetrievalService(by_strategy={"hybrid": [partial_chunk]})
+
+    # 1. MAX_CANDIDATE_CHUNKS exhausted after initial retrieval (1) blocks repair loop cleanly
+    cfg_chunks = Settings(
+        max_repair_attempts=3,
+        max_llm_calls=6,
+        max_candidate_chunks=1,
+        agentic_cross_strategy_probes=False,
+    )
+    orch_chunks = _make_orchestrator(
+        db_session=db_session,
+        retrieval_service=retrieval,
+        settings=cfg_chunks,
+    )
+    resp_chunks = orch_chunks.run_workflow(
+        AgenticAnswerRequest(
+            query="What is the minimum CGPA and what is the hostel curfew?",
+            retrieval_strategy="hybrid",
+            top_k=1,
+        )
+    )
+    assert resp_chunks.workflow_status == WorkflowStatus.BUDGET_EXHAUSTED
+    assert resp_chunks.stop_reason == "budget_exhausted"
+    assert resp_chunks.abstention_reason == "budget_exhausted"
+    assert [c.chunk_id for c in resp_chunks.accepted_evidence] == ["c_cgpa"]
+    summary = resp_chunks.budget_summary
+    assert summary["initial_budget"]["max_candidate_chunks"] == 1
+    assert summary["consumed_budget"]["retrieved_candidate_count"] == 1
+    assert summary["remaining_budget"]["candidate_chunks"] == 0
+    assert summary["tokens_available"] is False
+    assert summary["input_tokens"] is None
+    assert summary["output_tokens"] is None
+    assert summary["estimated_internal_cost"] >= 0.0
+
+    persisted = db_session.get(Workflow, resp_chunks.workflow_id)
+    assert persisted is not None
+    assert persisted.budget_summary["tokens_available"] is False
+    assert persisted.budget_summary["estimated_internal_cost"] == summary["estimated_internal_cost"]
+
+    # 2. MAX_WORKFLOW_DURATION_SECONDS exhaustion stops gracefully
+    cfg_dur = Settings(
+        max_repair_attempts=3,
+        max_llm_calls=6,
+        max_workflow_duration_seconds=0.00001,
+        agentic_cross_strategy_probes=False,
+    )
+    orch_dur = _make_orchestrator(
+        db_session=db_session,
+        retrieval_service=retrieval,
+        settings=cfg_dur,
+    )
+    resp_dur = orch_dur.run_workflow(
+        AgenticAnswerRequest(
+            query="What is the minimum CGPA and what is the hostel curfew?",
+            retrieval_strategy="hybrid",
+            top_k=1,
+        )
+    )
+    assert resp_dur.workflow_status == WorkflowStatus.BUDGET_EXHAUSTED
+    assert resp_dur.stop_reason == "budget_exhausted"
+
+    # 3. Observed Ollama tokens are accumulated without fabrication and capped by MAX_CONTEXT_TOKENS
+    good_chunk = _chunk(
+        "c_good",
+        "Placement eligibility requires a minimum cumulative CGPA of 7.5 and 85% attendance.",
+        score=0.90,
+    )
+
+    class _TokenGenStub(_StubGenerationService):
+        def generate_from_evidence(
+            self,
+            query: str,
+            retrieval_results: list[RetrievalResult],
+            *,
+            use_extractive_fallback: bool = True,
+            allow_llm: bool = True,
+            max_generation_tokens: int | None = None,
+        ) -> GenerationResponse:
+            _ = max_generation_tokens
+            res = super().generate_from_evidence(
+                query,
+                retrieval_results,
+                use_extractive_fallback=use_extractive_fallback,
+                allow_llm=allow_llm,
+            )
+            return res.model_copy(update={"input_tokens": 111, "output_tokens": 29})
+
+    orch_tok = _make_orchestrator(
+        db_session=db_session,
+        retrieval_service=_StubRetrievalService(by_strategy={"hybrid": [good_chunk]}),
+        generation_service=_TokenGenStub(),
+    )
+    resp_tok = orch_tok.run_workflow(
+        AgenticAnswerRequest(
+            query="What minimum CGPA and attendance are required for placement?",
+            retrieval_strategy="hybrid",
+            top_k=3,
+        )
+    )
+    assert resp_tok.workflow_status == WorkflowStatus.COMPLETED
+    assert resp_tok.budget_summary["tokens_available"] is True
+    assert resp_tok.budget_summary["input_tokens"] == 111
+    assert resp_tok.budget_summary["output_tokens"] == 29
+    assert resp_tok.budget_summary["total_tokens"] == 140

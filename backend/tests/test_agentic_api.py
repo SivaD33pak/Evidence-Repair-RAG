@@ -672,3 +672,54 @@ def test_agentic_answer_repair_path_and_trace_serialization(
     assert "execute_repair" in step_names
     assert "verify_evidence" in step_names
     assert step_names[-1] == "generate_answer"
+
+    # Verify full Phase 14 budget_summary contract in API response & persisted trace
+    budget = body["budget_summary"]
+    assert "initial_budget" in budget
+    assert "consumed_budget" in budget
+    assert "remaining_budget" in budget
+    assert budget["repair_attempts"] == 1
+    assert budget["decomposition_calls"] == 1
+    assert budget["retrieval_calls"] >= 2
+    assert budget["llm_calls"] >= 1
+    assert budget["tokens_available"] is False
+    assert budget["input_tokens"] is None
+    assert budget["output_tokens"] is None
+    assert budget["total_duration"] >= 0.0
+    assert budget["estimated_internal_cost"] > 0.0
+    assert trace["budget_summary"]["estimated_internal_cost"] == budget["estimated_internal_cost"]
+
+
+def test_agentic_answer_budget_exhausted_api_response(agentic_client: TestClient) -> None:
+    """Tight candidate budget stops repair via POST /agentic/answer with budget_exhausted."""
+    _upload_sample_doc(agentic_client)
+
+    tight_settings = Settings(
+        max_repair_attempts=3,
+        max_llm_calls=6,
+        max_candidate_chunks=1,
+        agentic_cross_strategy_probes=False,
+    )
+    prev_override = app.dependency_overrides.get(get_settings)
+    app.dependency_overrides[get_settings] = lambda: tight_settings
+    try:
+        resp = agentic_client.post(
+            "/agentic/answer",
+            json={
+                "query": "What is the minimum CGPA and what is the campus bus schedule?",
+                "retrieval_strategy": "hybrid",
+                "top_k": 1,
+                "enable_repair": True,
+            },
+        )
+    finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_settings] = prev_override
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["workflow_status"] == "budget_exhausted"
+    assert body["stop_reason"] == "budget_exhausted"
+    assert body["abstention_reason"] == "budget_exhausted"
+    assert body["budget_summary"]["initial_budget"]["max_candidate_chunks"] == 1
+    assert body["budget_summary"]["remaining_budget"]["candidate_chunks"] == 0

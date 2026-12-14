@@ -26,6 +26,8 @@ class RepairPlan(BaseModel):
     planner_method: RepairPlannerMode = "rule_based"
     fallback_used: bool = False
     fallback_reason: str | None = None
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
 
 
 class RepairExecutionResult(BaseModel):
@@ -47,6 +49,8 @@ class RepairExecutionResult(BaseModel):
     fallback_reason: str | None = None
     subquery_chunk_map: dict[str, list[str]] = Field(default_factory=dict)
     usage_counts: dict[str, int] = Field(default_factory=dict)
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
 
 
 class RepairExecuteRequest(BaseModel):

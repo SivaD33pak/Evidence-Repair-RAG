@@ -25,6 +25,7 @@ from backend.app.schemas.diagnosis import RepairActionType
 from backend.app.schemas.repair import RepairExecutionResult, RepairPlan
 from backend.app.schemas.retrieval import RetrievalResult
 from backend.app.services.bm25_service import tokenize
+from backend.app.services.budget_controller import extract_ollama_token_usage
 from backend.app.services.evidence_inspector import (
     extract_content_tokens,
     extract_json_object,
@@ -311,6 +312,8 @@ class RepairExecutor:
         raw_rerank = params.get("rerank")
         if raw_rerank is None:
             raw_rerank = _read_field(workflow_state, "rerank")
+        if raw_rerank is None:
+            raw_rerank = _read_field(workflow_state, "reranked")
         use_rerank = (
             self.settings.reranking_enabled if raw_rerank is None else bool(raw_rerank)
         )
@@ -362,7 +365,7 @@ class RepairExecutor:
         self,
         system_prompt: str,
         user_prompt: str,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], int | None, int | None]:
         """Call local Ollama /api/chat with JSON format and return parsed dict."""
         endpoint = f"{self.settings.ollama_base_url.strip().rstrip('/')}/api/chat"
         payload = {
@@ -416,7 +419,8 @@ class RepairExecutor:
             raise OllamaRepairExecutionError(f"Ollama returned malformed JSON: {exc}") from exc
         if not isinstance(parsed, dict):
             raise OllamaRepairExecutionError("Ollama JSON output must be an object.")
-        return parsed
+        in_tok, out_tok = extract_ollama_token_usage(raw_json)
+        return parsed, in_tok, out_tok
 
     def _search(
         self,
@@ -497,8 +501,12 @@ class RepairExecutor:
             "Return ONLY the JSON object."
         )
 
+        in_tok: int | None = None
+        out_tok: int | None = None
         try:
-            raw_obj = self._call_ollama_json(QUERY_REWRITING_SYSTEM_PROMPT, user_prompt)
+            raw_obj, in_tok, out_tok = self._call_ollama_json(
+                QUERY_REWRITING_SYSTEM_PROMPT, user_prompt
+            )
             validated = _LLMRewritePayload.model_validate(raw_obj)
         except (OllamaRepairExecutionError, ValidationError) as exc:
             return RepairExecutionResult(
@@ -527,6 +535,8 @@ class RepairExecutor:
                 success=False,
                 error_message="Ollama returned an empty rewritten query.",
                 usage_counts={"retrieval_calls": 0, "reranking_calls": 0, "llm_calls": 1},
+                input_tokens=in_tok,
+                output_tokens=out_tok,
             )
 
         clean_alts: list[str] = []
@@ -562,7 +572,14 @@ class RepairExecutor:
             },
             duration_ms=0.0,
             success=True,
-            usage_counts={"retrieval_calls": 1, "reranking_calls": 0, "llm_calls": 1},
+            usage_counts={
+                "retrieval_calls": 1,
+                "reranking_calls": 1 if ctx.rerank else 0,
+                "llm_calls": 1,
+                "raw_candidate_count": len(results),
+            },
+            input_tokens=in_tok,
+            output_tokens=out_tok,
         )
 
     def _execute_query_expansion(
@@ -645,7 +662,12 @@ class RepairExecutor:
             },
             duration_ms=0.0,
             success=True,
-            usage_counts={"retrieval_calls": 1, "reranking_calls": 0, "llm_calls": 0},
+            usage_counts={
+                "retrieval_calls": 1,
+                "reranking_calls": 1 if ctx.rerank else 0,
+                "llm_calls": 0,
+                "raw_candidate_count": len(results),
+            },
         )
 
     def _execute_strategy_switch(
@@ -687,7 +709,12 @@ class RepairExecutor:
             },
             duration_ms=0.0,
             success=True,
-            usage_counts={"retrieval_calls": 1, "reranking_calls": 0, "llm_calls": 0},
+            usage_counts={
+                "retrieval_calls": 1,
+                "reranking_calls": 1 if ctx.rerank else 0,
+                "llm_calls": 0,
+                "raw_candidate_count": len(results),
+            },
         )
 
     def _execute_candidate_pool_expansion(
@@ -729,7 +756,12 @@ class RepairExecutor:
             },
             duration_ms=0.0,
             success=True,
-            usage_counts={"retrieval_calls": 1, "reranking_calls": 0, "llm_calls": 0},
+            usage_counts={
+                "retrieval_calls": 1,
+                "reranking_calls": 1 if ctx.rerank else 0,
+                "llm_calls": 0,
+                "raw_candidate_count": len(results),
+            },
         )
 
     def _execute_reranking(
@@ -963,6 +995,8 @@ class RepairExecutor:
         fallback_reason: str | None = None
         llm_calls = 0
 
+        in_tok: int | None = None
+        out_tok: int | None = None
         if use_llm:
             llm_calls = 1
             user_prompt = (
@@ -973,7 +1007,9 @@ class RepairExecutor:
                 "Return ONLY the JSON object."
             )
             try:
-                raw_obj = self._call_ollama_json(QUERY_DECOMPOSITION_SYSTEM_PROMPT, user_prompt)
+                raw_obj, in_tok, out_tok = self._call_ollama_json(
+                    QUERY_DECOMPOSITION_SYSTEM_PROMPT, user_prompt
+                )
                 validated = _LLMDecomposePayload.model_validate(raw_obj)
                 subquestions = _validate_subquestions(
                     candidates=validated.subquestions,
@@ -1048,9 +1084,12 @@ class RepairExecutor:
             subquery_chunk_map=subquery_chunk_map,
             usage_counts={
                 "retrieval_calls": retrieval_calls,
-                "reranking_calls": 0,
+                "reranking_calls": retrieval_calls if ctx.rerank else 0,
                 "llm_calls": llm_calls,
+                "raw_candidate_count": sum(len(v) for v in subquery_results.values()),
             },
+            input_tokens=in_tok,
+            output_tokens=out_tok,
         )
 
     def _execute_broader_retrieval(
@@ -1089,7 +1128,12 @@ class RepairExecutor:
             },
             duration_ms=0.0,
             success=True,
-            usage_counts={"retrieval_calls": 1, "reranking_calls": 0, "llm_calls": 0},
+            usage_counts={
+                "retrieval_calls": 1,
+                "reranking_calls": 1 if ctx.rerank else 0,
+                "llm_calls": 0,
+                "raw_candidate_count": len(results),
+            },
         )
 
     def execute_repair(
