@@ -1,53 +1,60 @@
 # Evidence-Repair RAG
 
-> A modular, local-first **Standard RAG (Mode A) & Agentic Evidence-Repair RAG (Mode B) Evaluation Platform** (Phases 0–15), built with FastAPI, Sentence-Transformers, ChromaDB, `rank-bm25`, Ollama, SQLite, and Streamlit.
+> A local-first, dual-mode **Retrieval-Augmented Generation (RAG) & Experimental Evaluation Workbench** built with **FastAPI**, **Sentence-Transformers**, **ChromaDB**, **`rank-bm25`**, **Ollama**, **SQLite**, and **Streamlit**.
+
+Unlike traditional one-shot RAG pipelines that blindly pass weak or incomplete context to an LLM, **Evidence-Repair RAG** runs two comparable operating modes over the same indexed corpus:
+- **Mode A — Standard RAG:** Single-pass retrieval (`vector`, `bm25`, `hybrid`, or `rrf`), optional cross-encoder reranking, grounded answer generation with citations, and baseline retrieval evaluation.
+- **Mode B — Agentic Evidence-Repair RAG:** Inspects retrieved evidence before generation, diagnoses *why* retrieval failed when evidence is insufficient, executes targeted retrieval repairs within strict resource budgets, verifies whether repairs genuinely improved evidence across 7 dimensions, abstains honestly when evidence remains insufficient, and benchmarks itself against Fixed RAG, Always-On Iterative RAG, and 5 component ablations.
 
 ---
 
-## 1. Project Overview
+## Table of Contents
 
-**Evidence-Repair RAG** is an end-to-end local RAG experimentation and evaluation workbench built with **FastAPI**, **Sentence-Transformers**, **ChromaDB**, **`rank-bm25`**, **Ollama**, **SQLite**, and **Streamlit**.
-
-It allows developers and researchers to:
-- Ingest PDF and TXT documents with page-aware chunking and full source metadata tracking.
-- Compare four retrieval strategies behind one common interface: **Vector**, **BM25**, **Weighted Hybrid** (min-max fusion), and **Reciprocal Rank Fusion (RRF)**, plus optional **Cross-Encoder Reranking**.
-- Generate grounded answers with explicit chunk citations via local **Ollama** (or transparent **extractive fallback** when Ollama is offline).
-- Build labeled evaluation datasets, run reproducible retrieval experiments, inspect per-question retrieval traces, and compare configurations side by side in a 4-page Streamlit dashboard.
-
-> **Current Implementation Scope:** Phases 0–15 are implemented and verified end-to-end (Mode A Standard RAG + Mode B Agentic Evidence-Repair RAG, 7-dimension verification, budget control, and comparative evaluation + 9-page Streamlit dashboard).
-
----
-
-## 2. Problem Statement
-
-Standard RAG pipelines often fail silently when retrieval returns off-topic, incomplete, or poorly ranked passages:
-- **Dense-only retrieval** can miss exact policy codes, IDs, or rare keywords.
-- **Keyword-only retrieval (BM25)** misses paraphrases and semantic matches.
-- **Unmonitored generation** makes it hard to separate *retrieval failures* from *LLM synthesis failures*.
-- **Unstructured experimentation** makes it difficult to compare strategies (`vector` vs. `bm25` vs. `hybrid` vs. `rrf` + reranking) reproducibly on fixed ground-truth labels.
-
-This platform solves the baseline evaluation and observability problem first—establishing reproducible retrieval, explicit citation provenance, honest fallback behavior, and structured failure/answerability dataset labeling—before adding automated evidence inspection and repair in Phases 9–15.
+1. [Problem Statement](#1-problem-statement)
+2. [Dual-Mode System Architecture](#2-dual-mode-system-architecture)
+3. [Core Capabilities (Mode A & Mode B)](#3-core-capabilities-mode-a--mode-b)
+4. [Technology Stack](#4-technology-stack)
+5. [Project Structure](#5-project-structure)
+6. [Installation & Configuration](#6-installation--configuration)
+7. [Running Locally](#7-running-locally)
+8. [Streamlit Dashboard (9 Pages)](#8-streamlit-dashboard-9-pages)
+9. [API Reference](#9-api-reference)
+10. [Evaluation Methodology & Metrics](#10-evaluation-methodology--metrics)
+11. [Testing & Code Quality](#11-testing--code-quality)
+12. [Known Limitations](#12-known-limitations)
 
 ---
 
-## 3. Architecture Diagram
+## 1. Problem Statement
 
-All retrieval, generation, and evaluation logic lives in decoupled backend services (`backend/app/services/`), completely independent of FastAPI routes and Streamlit (`frontend/` communicates strictly over HTTP).
+Standard RAG systems fail silently when initial retrieval returns off-topic, fragmented, or poorly ranked passages:
+- **Dense-only vector search** can miss exact policy codes, IDs, or rare technical keywords.
+- **Keyword-only search (BM25)** struggles with semantic paraphrases and vocabulary mismatch.
+- **Always-on iterative loops** waste latency and compute on queries that already had sufficient evidence after the first pass.
+- **Unverified generation** forces an LLM to guess or hallucinate when retrieved context is incomplete, contradictory, or absent from the corpus.
+
+**Evidence-Repair RAG** makes retrieval sufficiency, failure diagnosis, targeted repair, evidence verification, and computational budgets explicit, inspectable, and experimentally measurable.
+
+---
+
+## 2. Dual-Mode System Architecture
+
+All retrieval, inspection, diagnosis, repair, verification, budgeting, generation, and evaluation logic lives inside decoupled backend services (`backend/app/services/`). The Streamlit frontend (`frontend/`) has zero imports from `backend/` and communicates strictly over HTTP JSON.
 
 ```mermaid
 flowchart TB
-    UI["Streamlit Dashboard (9 Pages)<br/>Standard RAG (4) | Agentic Search, Trace, Comparison, Ablation & Budget (5)"]
-    UI -->|"HTTP JSON (RagApiClient)"| API["FastAPI Backend<br/>/documents | /retrieval | /generation | /datasets | /experiments | /agentic | /repair"]
+    UI["Streamlit Dashboard (9 Pages)<br/>Mode A: Documents, Search, Evaluation, Experiments<br/>Mode B: Agentic Search, Workflow Trace, Agentic Experiments, Ablation Analysis, Budget Analysis"]
+    UI -->|"HTTP JSON (RagApiClient)"| API["FastAPI REST API<br/>/documents | /retrieval | /generation | /datasets | /experiments | /agentic | /repair"]
 
-    subgraph ModeA["Mode A: Standard RAG & Baseline Eval"]
+    subgraph ModeA["Mode A — Standard RAG"]
         Ingest["Ingestion & Chunking<br/>PyMuPDF + Sliding Window"]
         Ret["RetrievalService (BaseRetriever)<br/>Vector | BM25 | Weighted Hybrid | RRF"]
         Rerank["RerankingService<br/>Cross-Encoder"]
         Gen["GenerationService<br/>Ollama / Extractive Fallback"]
-        Eval["Dataset & EvaluationService<br/>P@K, R@K, MRR, Hit@K, Latency"]
+        EvalA["Baseline EvaluationService<br/>P@K, R@K, MRR, Hit@K, Latency"]
     end
 
-    subgraph ModeB["Mode B: Agentic Evidence-Repair RAG (Phases 9–15)"]
+    subgraph ModeB["Mode B — Agentic Evidence-Repair RAG"]
         direction LR
         Orch["AgenticOrchestrator<br/>11-Step State Machine"]
         Insp["EvidenceInspector<br/>Sufficiency & Contradictions"]
@@ -55,7 +62,7 @@ flowchart TB
         Plan["RepairPlanner & Executor<br/>7+1 Targeted Actions"]
         Ver["EvidenceVerifier<br/>7-Dimension Check & Abstention"]
         Bud["BudgetController<br/>Limits & Internal Cost Score"]
-        AEval["AgenticEvaluationService<br/>Fixed vs Always-On vs Repair + Ablations 1–5"]
+        EvalB["AgenticEvaluationService<br/>Fixed vs Always-On vs Repair + Ablations 1–5"]
     end
 
     API --> ModeA
@@ -68,7 +75,7 @@ flowchart TB
     Orch --> Ver
     Orch --> Bud
     Orch --> Gen
-    AEval --> Orch
+    EvalB --> Orch
 
     subgraph Storage["Local Persistence"]
         SQLite[("SQLite (data/app.db)<br/>Docs, Chunks, Datasets, Workflows, Experiments")]
@@ -82,277 +89,261 @@ flowchart TB
     Ingest --> BM25Mem
     Ingest --> Disk
     Orch --> SQLite
-    Eval --> SQLite
-    AEval --> SQLite
-    AEval --> Disk
+    EvalA --> SQLite
+    EvalB --> SQLite
+    EvalB --> Disk
+```
+
+### Mode B Execution Flow (11-Step Bounded Loop)
+
+```text
+START -> Create Workflow ID -> Initial Retrieval (preserved separately) -> Evidence Inspector
+                                                                                  |
+                                                                Sufficient? ------+------ Insufficient
+                                                                    |                           |
+                                                                    |                    Failure Diagnoser
+                                                                    |                           |
+                                                                    |                     Repair Planner
+                                                                    |                           |
+                                                                    |                      Budget Check
+                                                                    |                     /           \
+                                                                    |                 ALLOW           DENY -> Stop
+                                                                    |                   |
+                                                                    |            Repair Executor
+                                                                    |                   |
+                                                                    |           Evidence Verifier
+                                                                    |          /        |        \
+                                                                    |     Improved  Unchanged   Worse
+                                                                    |        |          |         |
+                                                                    |     Accept   Try Next     Reject
+                                                                    |        |      Action        |
+                                                                    |        +----------+---------+
+                                                                    |                   |
+                                                                    v                   v
+                                                            Generate Cited Answer   Abstain Honestly
+                                                                    \               /
+                                                                     v             v
+                                                                 Save Trace -> END
 ```
 
 ---
 
-## 4. Features
+## 3. Core Capabilities (Mode A & Mode B)
 
-- **Document Ingestion & Management:** Upload `.pdf` (per-page extraction preserving 1-based `page_number`) and UTF-8 `.txt` (`page_number = null`), inspect extracted chunks, and cleanly delete documents (removing stored files, SQLite rows, ChromaDB vectors, and rebuilding BM25).
-- **Four Retrieval Strategies (`BaseRetriever`):**
-  - `vector`: Dense semantic search via `sentence-transformers/all-MiniLM-L6-v2` and persistent ChromaDB (`cosine_similarity`).
-  - `bm25`: Lexical keyword search via `rank-bm25` (`BM25Okapi`), synchronized on startup/upload/delete.
-  - `hybrid`: Weighted score fusion with per-candidate-set min-max normalization (`dense_weight`, `bm25_weight`) and inspectable component scores.
+### Document Ingestion & Storage
+- **Multi-Format Ingestion:** Upload text-based `.pdf` files (via PyMuPDF preserving 1-based `page_number`) and UTF-8 `.txt` files (`page_number = null`).
+- **Source Provenance:** Every chunk retains `document_id`, `document_name`, `chunk_id`, `chunk_index`, and `page_number` across retrieval, reranking, repair, and citation generation.
+- **Clean Lifecycle Management:** Deleting a document removes its file on disk, SQLite rows, ChromaDB vectors, and rebuilds the in-memory BM25 index.
+
+### Mode A — Standard RAG
+- **Four Unified Retrieval Strategies (`BaseRetriever`):**
+  - `vector`: Dense semantic search using `sentence-transformers/all-MiniLM-L6-v2` and persistent ChromaDB (`cosine_similarity`).
+  - `bm25`: Lexical keyword search using `rank-bm25` (`BM25Okapi`).
+  - `hybrid`: Weighted min-max normalized score fusion (`dense_weight`, `bm25_weight`) with inspectable component scores.
   - `rrf`: Reciprocal Rank Fusion (`1 / (rrf_constant + rank)`) preserving `vector_rank`, `bm25_rank`, and `rrf_score`.
-- **Cross-Encoder Reranking:** Optional two-stage reranking (`cross-encoder/ms-marco-MiniLM-L-6-v2`) after any strategy, preserving `original_rank`, `original_score`, `reranker_score`, and source metadata.
-- **Grounded Generation & Honest Fallback:** Prompted local **Ollama** chat completion (`llama3.2`) returning structured `SourceCitation` items (`Source: <document_name>, page <page_number>, chunk <chunk_id>`). When Ollama is unreachable or times out, transparently returns an `extractive_fallback` (or `unavailable` if disabled) without fabricating LLM responses.
-- **Evaluation Framework:** Manage datasets and questions with `relevant_chunk_ids` validation plus `expected_answer`, `answerability` (`answerable`, `unanswerable`, `partially_answerable`), `failure_category`, `question_type`, and `document_collection_id`. Run reproducible experiments persisting exact configs and JSON traces (`data/experiments/`).
-- **9-Page Streamlit Dashboard:**
-  1. **Documents** — Multi-file upload, document list, chunk inspector, and deletion.
-  2. **Search** — Strategy selector (`vector`, `bm25`, `hybrid`, `rrf`), reranking toggle, score breakdown, and cited answer generation.
-  3. **Evaluation** — Dataset CRUD, chunk-level labeling, experiment runner, and failed-retrieval inspection.
-  4. **Experiments** — Side-by-side cohort comparison, metric/latency Altair charts, and per-question trace inspection.
-  5. **Agentic Search** — Mode B workflow execution with Evidence Inspection, Failure Diagnosis, Repair History, Initial vs. Accepted Evidence, Citations, and Budget Consumption.
-  6. **Workflow Trace** — Chronological step-by-step trace viewer (`WorkflowStep` + `RepairAttempt` payloads).
-  7. **Agentic Experiments** — Side-by-side Fixed RAG vs. Always-On Iterative RAG vs. Evidence-Repair RAG comparison, paired stats, and human grading rubric.
-  8. **Ablation Analysis** — Full Evidence-Repair RAG vs. Ablations 1–5 delta charts and impact tables.
-  9. **Budget Analysis** — Repair attempts, retrieval/reranking/LLM calls, latency percentiles (avg/median/P95), token telemetry, and normalized internal cost scores.
+- **Cross-Encoder Reranking:** Optional two-stage reranking (`cross-encoder/ms-marco-MiniLM-L-6-v2`) preserving `original_rank`, `original_score`, `reranker_score`, and `final_rank`.
+- **Grounded Generation & Honest Fallback:** Prompted local **Ollama** (`llama3.2`) generation with explicit chunk citations (`Source: <document_name>, page <page_number>, chunk <chunk_id>`). When Ollama is offline or times out, transparently returns an `extractive_fallback` response (or `unavailable` if disabled).
+
+### Mode B — Agentic Evidence-Repair RAG
+- **Evidence Inspector (`evidence_inspector.py`):** Evaluates relevance (score-type-aware across cosine similarity, distance, BM25, hybrid, RRF, and reranker logits), multi-aspect coverage, completeness, duplicates, and numeric/polarity contradictions across `heuristic`, `llm`, and `combined` modes.
+- **Failure Diagnoser (`failure_diagnoser.py`):** Two-stage diagnoser (deterministic signals + optional read-only cross-strategy/expanded-K/adjacent-chunk probes + optional Ollama structured JSON) classifying failures into 7 strict categories:
+  - `keyword_mismatch`, `semantic_retrieval_failure`, `keyword_retrieval_failure`, `ranking_failure`, `multi_part_question`, `insufficient_context`, `potentially_unavailable`.
+- **Targeted Repair Planner & Executor (`repair_planner.py`, `repair_executor.py`):** Selects non-repeated repairs matched to diagnosis and executes them by reusing `RetrievalService`, `RerankingService`, and SQLite `Chunk` lookups:
+  - `query_rewriting`, `query_expansion`, `strategy_switch` (including `hybrid` <-> `rrf`), `candidate_pool_expansion`, `reranking`, `adjacent_chunk_retrieval` (strictly same-document), `query_decomposition`, and `broader_retrieval`.
+- **Evidence Verifier (`evidence_verifier.py`):** Deterministically compares before vs. after evidence across 7 dimensions (relevance, coverage, completeness, diversity, duplicates, supporting chunk gains/losses, contradictions), rejects degraded or unchanged repairs while preserving prior valid evidence, and enforces 6 stopping conditions and 5 honest abstention reasons (`evidence_not_found`, `evidence_incomplete`, `evidence_contradictory`, `budget_exhausted`, `repair_attempts_unsuccessful`).
+- **Budget Controller (`budget_controller.py`):** Enforces configurable caps (`MAX_REPAIR_ATTEMPTS`, `MAX_LLM_CALLS`, `MAX_QUERY_REWRITES`, `MAX_DECOMPOSITION_CALLS`, `MAX_CANDIDATE_CHUNKS`, `MAX_WORKFLOW_DURATION_SECONDS`, `MAX_CONTEXT_TOKENS`, `MAX_GENERATION_TOKENS`) and strictly separates directly observed usage (and real Ollama `prompt_eval_count`/`eval_count` when available) from normalized `estimated_internal_cost` scores.
+- **Persistent Workflow Traces (`workflow_logger.py`):** Persists every workflow, chronological step (`WorkflowStep`), and `RepairAttempt` in SQLite for post-hoc auditability.
 
 ---
 
-## 5. Technology Stack
+## 4. Technology Stack
 
 | Layer | Technology |
 |---|---|
 | **Backend API** | Python 3.11+, FastAPI, Pydantic v2, pydantic-settings, SQLAlchemy 2.0, SQLite |
-| **Document Processing** | PyMuPDF (`pymupdf`), Python stdlib (`utf-8`), configurable character sliding-window chunking |
+| **Document Processing** | PyMuPDF (`pymupdf`), Python stdlib (`utf-8`), configurable sliding-window chunking |
 | **Embeddings & Vector DB** | `sentence-transformers` (`all-MiniLM-L6-v2`), ChromaDB (`PersistentClient`) |
 | **Lexical & Fusion** | `rank-bm25` (`BM25Okapi`), min-max weighted fusion, Reciprocal Rank Fusion (RRF) |
 | **Reranking** | `sentence-transformers` `CrossEncoder` (`ms-marco-MiniLM-L-6-v2`) |
-| **Local LLM** | Ollama (`/api/chat`, default `llama3.2`) + extractive fallback (zero paid APIs required) |
+| **Local LLM** | Ollama (`/api/chat`, default `llama3.2`) + deterministic extractive fallback (no paid APIs) |
 | **Frontend** | Streamlit, Altair, Pandas, `httpx` |
-| **Testing & Quality** | `pytest`, `Ruff`, Python type hints |
+| **Testing & Quality** | `pytest`, `Ruff`, strict Python type hints |
 
 ---
 
-## 6. Installation Instructions
+## 5. Project Structure
+
+```text
+.
+├── backend/
+│   ├── app/
+│   │   ├── main.py                              # FastAPI app, lifespan BM25 hydration, exception handlers
+│   │   ├── config.py                            # Central validated Settings (.env)
+│   │   ├── database.py                          # SQLite engine, session factory, idempotent migrations
+│   │   ├── api/                                 # Route handlers (documents, retrieval, generation, datasets, experiments, agentic, repair)
+│   │   ├── models/                              # SQLAlchemy ORM models (documents, chunks, datasets, experiments, workflows)
+│   │   ├── schemas/                             # Pydantic request/response & state-machine contracts
+│   │   └── services/                            # Decoupled Mode A & Mode B services + metrics
+│   └── tests/                                   # Unit & API tests (chunking, embeddings, retrieval, metrics, agentic, ablations)
+├── frontend/
+│   ├── app.py                                   # 9-page Streamlit navigation shell & health indicator
+│   ├── components/                              # HTTP RagApiClient, caching helpers, Altair chart builders
+│   ├── pages/                                   # 4 Mode A pages + 5 Mode B pages
+│   └── tests/                                   # Frontend AST isolation, client, chart, and AppTest suites
+├── scripts/
+│   ├── create_demo_dataset.py                   # Seed Mode A campus policy demo corpus & dataset
+│   ├── create_agentic_eval_datasets.py          # Seed multi-document Validation & Held-Out Test splits (8 categories)
+│   ├── tune_validation_thresholds.py            # Tune thresholds strictly on Validation Split
+│   └── run_phase15_evaluation.py                # Benchmark Fixed vs Always-On vs Evidence-Repair + Ablations 1–5
+├── data/                                        # Local SQLite DB, ChromaDB, uploads, datasets, experiment traces
+├── .env.example                                 # Complete documented configuration template
+└── pyproject.toml                               # Project dependencies, pytest, and Ruff configuration
+```
+
+---
+
+## 6. Installation & Configuration
 
 ### Prerequisites
 - **Python 3.11+** (tested on Python 3.13)
-- *(Optional)* **Ollama** installed locally if you want live LLM synthesis instead of extractive fallback.
+- *(Optional)* **Ollama** installed locally for live LLM generation, query rewriting, and token telemetry.
 
-### 1. Clone and Create Virtual Environment
+### Setup
 ```powershell
 git clone <your-repo-url>
 cd "Evidence Repair RAG"
 
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-```
-*(On macOS/Linux: `source .venv/bin/activate`)*
 
-### 2. Install Backend and Frontend Dependencies
-```powershell
 pip install -r backend/requirements.txt
 pip install -r frontend/requirements.txt
-```
-
-### 3. Configure Environment Variables (`.env`)
-Copy `.env.example` to `.env`:
-```powershell
 Copy-Item .env.example .env
 ```
+*(On macOS/Linux: `source .venv/bin/activate` and `cp .env.example .env`)*
 
-> **Windows `D:` Drive / Model Cache Tip:**  
-> `.env.example` configures `HF_HOME="./data/cache/huggingface"`, `SENTENCE_TRANSFORMERS_HOME="./data/cache/huggingface/hub"`, and `TORCH_HOME="./data/cache/torch"` so HuggingFace and PyTorch weights stay inside the project folder instead of filling your `C:` user profile.  
-> For Ollama models, set `OLLAMA_MODELS` as a Windows User/System environment variable (e.g. `D:\Development\ollama-models`) because Ollama does not read `.env`.
+> **Windows Drive / Model Cache Tip:**  
+> `.env.example` sets `HF_HOME="./data/cache/huggingface"`, `SENTENCE_TRANSFORMERS_HOME="./data/cache/huggingface/hub"`, and `TORCH_HOME="./data/cache/torch"` so HuggingFace and PyTorch weights stay inside the repository directory. For Ollama models, set `OLLAMA_MODELS` as a Windows User/System environment variable (Ollama does not read `.env`).
 
 <details>
-<summary>All Environment Variables (<code>.env.example</code>)</summary>
+<summary>Key Environment Variables (<code>.env.example</code>)</summary>
 
-| Variable | Default | Purpose |
+| Group | Variables | Defaults |
 |---|---|---|
-| `APP_NAME` | `"Evidence-Repair RAG"` | FastAPI title and startup banner |
-| `LOG_LEVEL` | `"INFO"` | Application logging level |
-| `DATABASE_URL` | `"sqlite:///./data/app.db"` | SQLAlchemy SQLite database URL |
-| `UPLOAD_DIRECTORY` | `"./data/uploads"` | Stored raw PDF/TXT upload path |
-| `DATASETS_DIRECTORY` | `"./data/datasets"` | Exported dataset JSON snapshots |
-| `EXPERIMENTS_DIRECTORY` | `"./data/experiments"` | Persisted experiment JSON traces |
-| `CHUNK_SIZE` | `500` | Character chunk size (`> 0`) |
-| `CHUNK_OVERLAP` | `50` | Character overlap (`>= 0` and `< CHUNK_SIZE`) |
-| `EMBEDDING_MODEL` | `"sentence-transformers/all-MiniLM-L6-v2"` | Dense embedding model |
-| `VECTOR_DATABASE_PATH` | `"./data/chroma"` | Persistent ChromaDB directory |
-| `CHROMA_COLLECTION_NAME` | `"evidence_repair_chunks"` | ChromaDB collection name |
-| `DEFAULT_TOP_K` | `5` | Default retrieval result count |
-| `INITIAL_RETRIEVAL_TOP_K` | `20` | Candidate pool size for hybrid/RRF/reranking |
-| `RERANK_CANDIDATES` | `20` | Max candidates passed to CrossEncoder |
-| `FINAL_TOP_K` | `5` | Default final count when reranking is enabled |
-| `DENSE_WEIGHT` | `0.5` | Default dense weight for `hybrid` |
-| `BM25_WEIGHT` | `0.5` | Default BM25 weight for `hybrid` |
-| `RRF_CONSTANT` | `60` | Default `k` for RRF (`> 0`) |
-| `RERANKING_ENABLED` | `false` | Default reranking toggle |
-| `RERANKER_MODEL` | `"cross-encoder/ms-marco-MiniLM-L-6-v2"` | Cross-Encoder reranker model |
-| `OLLAMA_BASE_URL` | `"http://localhost:11434"` | Local Ollama server URL |
-| `OLLAMA_MODEL` | `"llama3.2"` | Local Ollama model name |
-| `OLLAMA_TIMEOUT_SECONDS` | `120` | Ollama HTTP timeout in seconds |
-| `BACKEND_URL` | `"http://127.0.0.1:8000"` | FastAPI URL used by Streamlit (`127.0.0.1` avoids Windows IPv6 delay) |
-| `HF_HOME` | `"./data/cache/huggingface"` | Local HuggingFace cache path |
-| `SENTENCE_TRANSFORMERS_HOME` | `"./data/cache/huggingface/hub"` | Local Sentence-Transformers cache path |
-| `TORCH_HOME` | `"./data/cache/torch"` | Local PyTorch cache path |
+| **Storage & Chunking** | `DATABASE_URL`, `UPLOAD_DIRECTORY`, `DATASETS_DIRECTORY`, `EXPERIMENTS_DIRECTORY`, `CHUNK_SIZE`, `CHUNK_OVERLAP` | `./data/*`, `500`, `50` |
+| **Retrieval & Reranking** | `EMBEDDING_MODEL`, `DEFAULT_TOP_K`, `INITIAL_RETRIEVAL_TOP_K`, `DENSE_WEIGHT`, `BM25_WEIGHT`, `RRF_CONSTANT`, `RERANKING_ENABLED`, `RERANKER_MODEL` | `all-MiniLM-L6-v2`, `5`, `20`, `0.5/0.5`, `60`, `false`, `ms-marco-MiniLM-L-6-v2` |
+| **Local LLM** | `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS` | `http://localhost:11434`, `llama3.2`, `120` |
+| **Mode B Inspection & Diagnosis** | `EVIDENCE_INSPECTION_MODE`, `EVIDENCE_MIN_RELEVANCE`, `EVIDENCE_MIN_COVERAGE`, `EVIDENCE_MIN_COMPLETENESS`, `DIAGNOSIS_MODE`, `DIAGNOSIS_POLICY` | `heuristic`, `0.40`, `0.50`, `0.50`, `rule_based`, `prefer_llm_when_ambiguous` |
+| **Mode B Repair & Verification** | `REPAIR_PLANNER_MODE`, `REPAIR_LLM_ENABLED`, `MAX_SUBQUESTIONS`, `REPAIR_ADJACENT_WINDOW`, `MAX_CONSECUTIVE_NO_IMPROVEMENT`, `VERIFICATION_MIN_IMPROVEMENT_DELTA` | `rule_based`, `true`, `3`, `1`, `2`, `0.02` |
+| **Budget & Cost Weights** | `MAX_REPAIR_ATTEMPTS`, `MAX_LLM_CALLS`, `MAX_QUERY_REWRITES`, `MAX_DECOMPOSITION_CALLS`, `MAX_CANDIDATE_CHUNKS`, `MAX_WORKFLOW_DURATION_SECONDS`, `BUDGET_*_WEIGHT` | `3`, `6`, `2`, `1`, `80`, `180.0`, `0.25/0.50/1.00/0.001` |
+| **Dashboard** | `BACKEND_URL` | `http://127.0.0.1:8000` |
 
 </details>
 
 ---
 
-## 7. Local Execution Instructions
+## 7. Running Locally
 
-### Terminal 1 — Start the FastAPI Backend
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload
-```
-- API root: `http://127.0.0.1:8000`
-- Interactive Swagger docs: `http://127.0.0.1:8000/docs`
-- Health check: `GET http://127.0.0.1:8000/health` → `{"status": "healthy"}`
+Open three terminals in the repository root:
 
-### Terminal 2 — Start the Streamlit Dashboard
-```powershell
-.\.venv\Scripts\streamlit.exe run frontend/app.py
-```
-- Dashboard URL: `http://localhost:8501`
-
-### Terminal 3 *(Optional)* — Start Local Ollama for LLM Answers
-```powershell
-ollama pull llama3.2
-ollama serve
-```
-*(If Ollama is not running, `/generation/answer` and the Search page transparently return an `extractive_fallback` answer with full retrieved passages and source citations.)*
+1. **Ollama (optional; enables live `llama3.2` generation, query rewriting, and token counts):**
+   ```powershell
+   ollama pull llama3.2
+   ollama serve
+   ```
+2. **FastAPI Backend:**
+   ```powershell
+   .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload
+   ```
+   * API Root: `http://127.0.0.1:8000` | Swagger UI: `http://127.0.0.1:8000/docs`
+3. **Streamlit Dashboard:**
+   ```powershell
+   .\.venv\Scripts\streamlit.exe run frontend/app.py
+   ```
+   * Dashboard URL: `http://localhost:8501`
 
 ---
 
-## 8. API Documentation
+## 8. Streamlit Dashboard (9 Pages)
 
-| Method | Endpoint | Purpose |
-|---|---|---|
-| `GET` | `/health` | Service health check |
-| `POST` | `/documents/upload` | Upload PDF/TXT, extract, chunk, embed, index |
-| `GET` | `/documents` | List ingested documents |
-| `GET` | `/documents/{document_id}` | Get document metadata |
-| `GET` | `/documents/{document_id}/chunks` | Inspect extracted chunks and page metadata |
-| `DELETE` | `/documents/{document_id}` | Delete file, SQLite rows, Chroma vectors, rebuild BM25 |
-| `POST` | `/retrieval/vector` | Dense vector search |
-| `POST` | `/retrieval/search` | Unified search (`vector`, `bm25`, `hybrid`, `rrf`) + optional rerank |
-| `POST` | `/retrieval/rerank` | Retrieve or accept explicit candidates and rerank |
-| `POST` | `/generation/answer` | Retrieve context and generate cited answer via Ollama or fallback |
-| `POST` | `/datasets` | Create evaluation dataset |
-| `GET` | `/datasets` | List datasets |
-| `GET` | `/datasets/{dataset_id}` | Get dataset details and labeled questions |
-| `POST` | `/datasets/{dataset_id}/questions` | Add labeled question (with Update 2 metadata) |
-| `PUT` | `/datasets/{dataset_id}/questions/{question_id}` | Update question text, chunks, or metadata |
-| `DELETE` | `/datasets/{dataset_id}/questions/{question_id}` | Delete a question |
-| `POST` | `/experiments/run` | Run retrieval experiment and save traces |
-| `GET` | `/experiments` | List saved experiments |
-| `GET` | `/experiments/{experiment_id}` | Get full experiment config, metrics, and traces |
-| `POST` | `/agentic/inspect` | Retrieve passages and inspect evidence sufficiency |
-| `POST` | `/agentic/diagnose` | Inspect sufficiency and diagnose retrieval failure |
-| `POST` | `/repair/execute` | Execute a validated targeted repair action |
-| `POST` | `/agentic/answer` | Execute complete bounded 11-step Evidence-Repair workflow |
-| `GET` | `/agentic/workflows` | List persisted agentic workflows |
-| `GET` | `/agentic/workflows/{workflow_id}` | Retrieve full persisted workflow details |
-| `GET` | `/agentic/workflows/{workflow_id}/trace` | Retrieve chronological workflow steps and repair attempts |
-| `POST` | `/experiments/agentic/run` | Run Fixed / Always-On / Evidence-Repair / Ablation 1–5 experiment |
-| `GET` | `/experiments/agentic` | List saved Phase 15 agentic experiments |
-| `GET` | `/experiments/agentic/compare` | Paired statistical comparison across agentic experiments |
-| `GET` | `/experiments/agentic/{experiment_id}` | Get full agentic experiment config, metrics, and traces |
-| `POST` | `/experiments/agentic/{experiment_id}/grades` | Submit human evaluation rubric annotations |
+The navigation sidebar groups the UI cleanly into **Mode A (Standard RAG)** and **Mode B (Agentic Evidence-Repair)**:
 
-### Example Payloads
+### Mode A — Standard RAG
+1. **Documents:** Upload `.pdf` / `.txt` files, view page/chunk counts, filter and inspect chunk text, and cleanly delete documents.
+2. **Search:** Run `vector`, `bm25`, `hybrid`, or `rrf` retrieval with optional Cross-Encoder reranking, inspect rank/score breakdowns and rerank shifts, and generate cited answers.
+3. **Evaluation:** Create datasets, label `relevant_chunk_ids` + `expected_answer` + `answerability` + `failure_category` + `question_type` + `benchmark_category`, run Mode A retrieval experiments, and inspect failed retrievals.
+4. **Experiments:** Compare Mode A experiments side by side across configurations, metrics, latency charts, and per-question traces.
 
-**Unified RRF Search with Reranking (`POST /retrieval/search`):**
-```json
-{
-  "query": "What minimum CGPA and workshop attendance are required for Tier-1 placement?",
-  "strategy": "rrf",
-  "top_k": 5,
-  "rrf_constant": 60,
-  "rerank": true
-}
-```
-
-**Grounded Answer Generation (`POST /generation/answer`):**
-```json
-{
-  "query": "How many books can undergraduate students borrow?",
-  "strategy": "hybrid",
-  "top_k": 3,
-  "dense_weight": 0.5,
-  "bm25_weight": 0.5,
-  "rerank": false,
-  "use_extractive_fallback": true
-}
-```
-
-**Add Extended Evaluation Question (`POST /datasets/{dataset_id}/questions`):**
-```json
-{
-  "question_text": "What is the campus shuttle bus fare to the city airport?",
-  "relevant_chunk_ids": [],
-  "expected_answer": null,
-  "answerability": "unanswerable",
-  "failure_category": "potentially_unavailable",
-  "question_type": "unanswerable"
-}
-```
-
-**Run Evaluation Experiment (`POST /experiments/run`):**
-```json
-{
-  "dataset_id": "ds_7841a7789ec9",
-  "retrieval_strategy": "rrf",
-  "top_k": 3,
-  "rrf_constant": 60,
-  "reranking_enabled": true
-}
-```
+### Mode B — Agentic Evidence-Repair
+5. **Agentic Search:** Execute the 11-step Evidence-Repair pipeline and inspect 5 dedicated tabs: **Evidence Inspection**, **Failure Diagnosis**, **Repair History**, **Initial vs. Accepted Evidence**, and **Budget Consumption**.
+6. **Workflow Trace:** Audit persisted chronological `WorkflowStep` inputs, outputs, statuses, errors, and durations for any `wf_*` run.
+7. **Agentic Experiments:** Run and compare **Fixed RAG**, **Always-On Iterative RAG**, and **Evidence-Repair RAG** across retrieval, answer quality, reliability, efficiency, paired comparisons, and submit **Human Grading Rubric** annotations.
+8. **Ablation Analysis:** Compare Full Evidence-Repair RAG against **Ablations 1–5** (removing Evidence Inspector, Failure Diagnoser, Repair Planner, Evidence Verifier, or Budget Controller) with delta charts.
+9. **Budget Analysis:** Compare average/median/P95 latency, retrieval/rerank/repair/LLM calls, observed token telemetry, stop reasons, and `estimated_internal_cost` across experiments.
 
 ---
 
-## 9. Evaluation Instructions & Demo Workflow
+## 9. API Reference
 
-### Seed the Sample Corpus and Dataset
-Run the deterministic demo seeding script (creates 4 campus policy documents under `data/datasets/demo_corpus/` and 7 questions—6 answerable + 1 unanswerable—with `expected_answer`, `answerability`, `failure_category`, and `question_type`):
+| Mode | Method | Endpoint | Purpose |
+|---|---|---|---|
+| **Core** | `GET` | `/health` | Service health check |
+| **Core** | `POST` | `/documents/upload` | Upload PDF/TXT, extract, chunk, embed, and index |
+| **Core** | `GET` | `/documents` | List ingested documents |
+| **Core** | `GET` | `/documents/{document_id}/chunks` | Inspect extracted chunks and page metadata |
+| **Core** | `DELETE` | `/documents/{document_id}` | Remove file, SQLite rows, Chroma vectors, and rebuild BM25 |
+| **Mode A** | `POST` | `/retrieval/vector`, `/retrieval/search`, `/retrieval/rerank` | Vector, BM25, weighted hybrid, RRF retrieval + reranking |
+| **Mode A** | `POST` | `/generation/answer` | Single-pass retrieval + cited answer (or extractive fallback) |
+| **Mode A** | `POST` / `GET` / `PUT` / `DELETE` | `/datasets/*` | Manage labeled evaluation datasets and questions |
+| **Mode A** | `POST` / `GET` | `/experiments/run`, `/experiments`, `/experiments/{id}` | Run and inspect baseline retrieval experiments |
+| **Mode B** | `POST` | `/agentic/inspect` | Retrieve passages and evaluate evidence sufficiency |
+| **Mode B** | `POST` | `/agentic/diagnose` | Inspect sufficiency and diagnose retrieval failure |
+| **Mode B** | `POST` | `/repair/execute` | Execute one validated targeted repair action |
+| **Mode B** | `POST` | `/agentic/answer` | Execute complete bounded 11-step Evidence-Repair workflow |
+| **Mode B** | `GET` | `/agentic/workflows`, `/agentic/workflows/{id}`, `/agentic/workflows/{id}/trace` | List and inspect persisted workflows and chronological traces |
+| **Mode B** | `POST` / `GET` | `/experiments/agentic/run`, `/experiments/agentic`, `/experiments/agentic/{id}` | Run and retrieve Fixed / Always-On / Evidence-Repair / Ablation experiments |
+| **Mode B** | `GET` / `POST` | `/experiments/agentic/compare`, `/experiments/agentic/{id}/grades` | Paired statistical comparisons & human grading annotations |
 
+---
+
+## 10. Evaluation Methodology & Metrics
+
+### Experimental Systems & Ablations
+- **System A (`fixed_rag`):** Single retrieval pass + grounded generation (no repair loop or abstention gate).
+- **System B (`always_on_iterative`):** Runs a fixed unconditional repair policy (`candidate_pool_expansion` -> complementary `strategy_switch`) on every query without inspection, diagnosis, verification, or abstention.
+- **System C (`evidence_repair`):** Full adaptive Mode B pipeline with **5 genuine component ablations** (`ablation_no_inspector`, `ablation_no_diagnoser`, `ablation_no_planner`, `ablation_no_verifier`, `ablation_no_budget`).
+
+### Dataset Splits & 8 Question Categories
+Datasets support strict **Validation** (threshold tuning only) and **Held-Out Test** (evaluation only) splits across 8 categories:
+`direct_factual`, `semantic_paraphrase`, `keyword_mismatch`, `multi_part`, `surrounding_context`, `multi_chunk_distributed`, `unanswerable`, and `difficult_retrieval`.
+
+### Metrics Suite
+- **Retrieval:** `Precision@K`, `Recall@K`, `MRR`, `Hit Rate@K`, `evidence_coverage`, `retrieval_improvement_after_repair`, `repair_success_rate`. *(Unlabeled/unanswerable questions are tracked as `skipped_unlabeled` and excluded from retrieval metric denominators.)*
+- **Answer Quality:** Deterministic `answer_correctness`, `faithfulness`, `citation_correctness`, `answer_completeness`, and `appropriate_abstention`, plus human rubric grading and optional supplementary LLM-as-a-judge.
+- **Reliability:** `unsupported_answer_rate`, `abstention_precision`, `abstention_recall`, `correct_abstention_rate`, and `failure_recovery_rate` (always reporting exact sample counts `n`).
+- **Efficiency & Statistics:** Average/median/P95 latency, retrieval/rerank/repair/LLM calls, observed token counts (`None` when unavailable, never fabricated), `estimated_internal_cost` (normalized internal score, never monetary spend), SD/IQR, and paired win/tie/loss + bootstrap 95% CIs on identical questions.
+
+### Reproducible Evaluation Commands
 ```powershell
-# Standalone mode (run when backend is stopped, or restart backend afterward to hydrate BM25)
+# Optional Mode A demo corpus & dataset
 .\.venv\Scripts\python.exe scripts/create_demo_dataset.py --reset
 
-# Or seed live against a running FastAPI server
-.\.venv\Scripts\python.exe scripts/create_demo_dataset.py --api-url http://127.0.0.1:8000
+# Mode B multi-document Validation & Held-Out Test splits
+.\.venv\Scripts\python.exe scripts/create_agentic_eval_datasets.py --reset
+
+# Tune thresholds strictly on Validation Split
+.\.venv\Scripts\python.exe scripts/tune_validation_thresholds.py
+
+# Run Fixed vs Always-On vs Evidence-Repair + Ablations 1-5 on Held-Out Test Split
+.\.venv\Scripts\python.exe scripts/run_phase15_evaluation.py --strategy hybrid --top-k 3
 ```
 
-### Step-by-Step Portfolio Demonstration
-1. Start FastAPI (`uvicorn`) and Streamlit (`frontend/app.py`), and confirm **Backend: Healthy** in the sidebar.
-2. **Documents page:** Inspect the 4 seeded policy documents (or upload your own `.pdf`/`.txt`) and browse chunk IDs and page numbers.
-3. **Search page:** Run `"What minimum CGPA and workshop attendance are required for Tier-1 placement?"` across `vector`, `bm25`, `hybrid`, and `rrf` (with and without reranking) to inspect rank shifts, component scores, citations, and grounded generation / extractive fallback.
-4. **Evaluation page:** Select **Campus Policies Demo Dataset**, inspect labeled chunks and `unanswerable` questions, and run experiments for `vector`, `bm25`, `hybrid`, `rrf`, and `hybrid + rerank`.
-5. **Experiments page:** Select multiple saved experiments to compare configs, `Precision@K`, `Recall@K`, `MRR`, `Hit Rate@K`, latency charts, and per-question retrieval traces side by side.
-
 ---
 
-## 10. Metric Definitions
-
-All evaluation metrics are computed deterministically in `backend/app/services/evaluation_service.py` (independent of Streamlit):
-
-- **Precision@K:**
-  $$\text{Precision@K} = \frac{|\text{Retrieved}_{1..K} \cap \text{Relevant}|}{K}$$
-- **Recall@K:**
-  $$\text{Recall@K} = \frac{|\text{Retrieved}_{1..K} \cap \text{Relevant}|}{|\text{Relevant}|}$$
-- **MRR (Mean Reciprocal Rank):**
-  $$\text{RR@K} = \begin{cases} \frac{1}{\text{rank}_1} & \text{if first relevant chunk appears at } \text{rank}_1 \le K \\ 0 & \text{otherwise} \end{cases}$$
-  averaged across all labeled questions.
-- **Hit Rate@K:** `1.0` if at least one relevant chunk appears in top `K`, else `0.0`, averaged across labeled questions.
-- **Latency (`latency_ms`):** Retrieval wall-clock time measured per question using `time.perf_counter()`, plus dataset-level `avg_latency_ms`.
-
-> **Missing / Unanswerable Label Rule:** Questions with empty `relevant_chunk_ids` (such as `unanswerable` questions) are recorded as `skipped_unlabeled` with retrieval traces captured, and are **explicitly excluded** from retrieval metric denominators—never silently zeroed. Evaluating a dataset with zero labeled questions raises an explicit error.
-
----
-
-## 11. Testing Instructions
+## 11. Testing & Code Quality
 
 ```powershell
-# Run full backend and frontend automated test suite (models/Ollama mocked for speed)
+# Run full backend and frontend test suites
 .\.venv\Scripts\python.exe -m pytest backend/tests frontend/tests -v
 
 # Run Ruff linter across the repository
@@ -364,33 +355,7 @@ All evaluation metrics are computed deterministically in `backend/app/services/e
 ## 12. Known Limitations
 
 - **No OCR for scanned PDFs:** Image-only PDFs without an embedded text layer are rejected (`400 Bad Request`).
-- **Character-based chunking:** Splits by character window (`CHUNK_SIZE`, `CHUNK_OVERLAP`) rather than semantic/layout-aware boundaries; `Experiment` records active global `Settings` chunk parameters rather than historical per-document chunk settings.
-- **In-memory BM25 index:** Rebuilt from SQLite `chunks` on startup, upload, and deletion (well-suited for local/medium corpora, not distributed sharding).
-- **Single-user local SQLite:** Designed for local reproducibility and portfolio evaluation, not concurrent multi-tenant writes.
-- **Deferred / Supplementary Metrics:** Automated answer-quality metrics (`answer_correctness`, `faithfulness`, `citation_correctness`, `answer_completeness`) use deterministic lexical/claim scoring against `expected_answer` and `accepted_evidence`; human grading rubrics (`POST /experiments/agentic/{id}/grades`) and optional supplementary LLM-as-a-judge are supported alongside them.
-
----
-
-## 13. Agentic Evidence-Repair Capabilities & Evaluation Commands (Phases 9–15)
-
-> **Status:** **Implemented and verified (Phases 9–15).**
-
-1. **Phase 9 — Evidence Inspector (`evidence_inspector.py`, `POST /agentic/inspect`):** Inspects retrieved evidence sufficiency across relevance, coverage, completeness, duplicates, and contradictions (`heuristic`, `llm`, `combined`).
-2. **Phase 10 — Failure Diagnoser (`failure_diagnoser.py`, `POST /agentic/diagnose`):** Classifies retrieval failures across the 7-category taxonomy (`keyword_mismatch`, `semantic_retrieval_failure`, `keyword_retrieval_failure`, `ranking_failure`, `multi_part_question`, `insufficient_context`, `potentially_unavailable`).
-3. **Phase 11 — Targeted Repair Planner & Executor (`repair_planner.py`, `repair_executor.py`, `POST /repair/execute`):** Executes 7+1 targeted repairs reusing `RetrievalService` and `RerankingService`.
-4. **Phase 12 — Agentic Orchestrator (`agentic_orchestrator.py`, `POST /agentic/answer`):** Coordinates the 11-step Evidence-Repair state machine with persistent SQLite traces.
-5. **Phase 13 — Evidence Verifier (`evidence_verifier.py`):** Compares before/after evidence across 7 dimensions, rejects degraded repairs, and enforces 6 stopping conditions and 5 honest abstention reasons.
-6. **Phase 14 — Budget Controller (`budget_controller.py`):** Enforces hard resource caps, tracks observed usage + Ollama token telemetry separately from `estimated_internal_cost`.
-7. **Phase 15 — Agentic Evaluation & Dashboard (`agentic_evaluation_service.py`, `agentic_metrics.py`, `POST /experiments/agentic/run`):** Evaluates Fixed RAG vs. Always-On Iterative RAG vs. Evidence-Repair RAG + Ablations 1–5 across Validation and Held-Out Test splits, with 5 new Streamlit views.
-
-### Reproducible Phase 15 Commands
-```powershell
-# 1. Seed multi-document Validation & Held-Out Test splits (all 8 question categories)
-.\.venv\Scripts\python.exe scripts/create_agentic_eval_datasets.py --reset
-
-# 2. Tune thresholds strictly on the Validation Split
-.\.venv\Scripts\python.exe scripts/tune_validation_thresholds.py
-
-# 3. Run Fixed vs Always-On vs Evidence-Repair + Ablations 1-5 on Held-Out Test Split
-.\.venv\Scripts\python.exe scripts/run_phase15_evaluation.py --strategy hybrid --top-k 3
-```
+- **Character-based chunking:** Uses sliding character windows (`CHUNK_SIZE`, `CHUNK_OVERLAP`) rather than layout/semantic segmentation.
+- **In-memory BM25 index:** Hydrated from SQLite `chunks` on startup, upload, and deletion—suited for local/medium corpora rather than distributed sharding.
+- **Single-user local SQLite:** Built for local reproducibility and experimentation, not high-concurrency multi-tenant production traffic.
+- **Local small-LLM variance:** In `combined` inspection mode, small local models (e.g., `llama3.2` 3B) can occasionally over-flag missing aspects relative to deterministic `heuristic` checks; switching `inspection_mode` to `heuristic` keeps fast deterministic inspection while preserving `llama3.2` for answer synthesis.
