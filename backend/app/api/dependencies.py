@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.config import Settings, get_settings
 from backend.app.database import get_db
+from backend.app.services.agentic_orchestrator import AgenticOrchestrator
 from backend.app.services.bm25_service import BM25Service
 from backend.app.services.embedding_service import EmbeddingService
 from backend.app.services.evidence_inspector import EvidenceInspector
@@ -187,6 +188,29 @@ def get_repair_executor(
     """Provide a RepairExecutor wired with RetrievalService, SQLite session, and settings."""
     return RepairExecutor(
         retrieval_service=retrieval_service,
+        db=db,
+        settings=settings,
+    )
+
+
+def get_agentic_orchestrator(
+    retrieval_service: Annotated[RetrievalService, Depends(get_retrieval_service)],
+    generation_service: Annotated[GenerationService, Depends(get_generation_service)],
+    evidence_inspector: Annotated[EvidenceInspector, Depends(get_evidence_inspector)],
+    failure_diagnoser: Annotated[FailureDiagnoser, Depends(get_failure_diagnoser)],
+    repair_planner: Annotated[RepairPlanner, Depends(get_repair_planner)],
+    repair_executor: Annotated[RepairExecutor, Depends(get_repair_executor)],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AgenticOrchestrator:
+    """Provide a Phase 12 AgenticOrchestrator wired with all Mode B services."""
+    return AgenticOrchestrator(
+        retrieval_service=retrieval_service,
+        generation_service=generation_service,
+        evidence_inspector=evidence_inspector,
+        failure_diagnoser=failure_diagnoser,
+        repair_planner=repair_planner,
+        repair_executor=repair_executor,
         db=db,
         settings=settings,
     )

@@ -194,39 +194,19 @@ class GenerationService:
         model_used = str(payload.get("model") or self.ollama_model)
         return answer_text, model_used
 
-    def generate_answer(
+    def generate_from_evidence(
         self,
         query: str,
-        top_k: int | None = None,
-        strategy: str = "vector",
-        dense_weight: float | None = None,
-        bm25_weight: float | None = None,
-        rrf_constant: int | None = None,
-        rerank: bool | None = None,
-        initial_top_k: int | None = None,
+        retrieval_results: list[RetrievalResult],
+        *,
         use_extractive_fallback: bool = True,
+        allow_llm: bool = True,
     ) -> GenerationResponse:
-        """Retrieve relevant passages and generate a grounded answer via Ollama or fallback."""
+        """Generate a grounded answer from supplied retrieval_results via Ollama or fallback."""
         clean_query = query.strip() if query else ""
         if not clean_query:
             raise ValueError("Query must not be empty.")
 
-        clean_strategy = strategy.strip() if strategy else ""
-        settings = get_settings()
-        use_rerank = settings.reranking_enabled if rerank is None else rerank
-        default_k = settings.final_top_k if use_rerank else settings.default_top_k
-        resolved_top_k = default_k if top_k is None else top_k
-
-        retrieval_results = self.retrieval_service.search(
-            query=clean_query,
-            strategy=clean_strategy,
-            top_k=resolved_top_k,
-            rerank=use_rerank,
-            initial_top_k=initial_top_k,
-            dense_weight=dense_weight,
-            bm25_weight=bm25_weight,
-            rrf_constant=rrf_constant,
-        )
         was_reranked = any(result.reranked for result in retrieval_results)
         reranker_model = self.retrieval_service.reranker_model_name if was_reranked else None
 
@@ -251,6 +231,42 @@ class GenerationService:
             )
 
         sources = build_source_citations(retrieval_results)
+        if not allow_llm:
+            if use_extractive_fallback:
+                return GenerationResponse(
+                    query=clean_query,
+                    answer=_build_extractive_fallback_answer(
+                        top_result=retrieval_results[0],
+                        top_citation=sources[0],
+                    ),
+                    sources=sources,
+                    retrieval_results=retrieval_results,
+                    generation_model="extractive_fallback",
+                    fallback_used=True,
+                    reranked=was_reranked,
+                    reranker_model=reranker_model,
+                    error_message=None,
+                    notice=(
+                        "LLM call budget reached; returning an extractive fallback from the "
+                        "highest-ranked accepted passage without invoking Ollama."
+                    ),
+                )
+            return GenerationResponse(
+                query=clean_query,
+                answer="",
+                sources=sources,
+                retrieval_results=retrieval_results,
+                generation_model="unavailable",
+                fallback_used=False,
+                reranked=was_reranked,
+                reranker_model=reranker_model,
+                error_message="LLM call budget reached.",
+                notice=(
+                    "LLM call budget reached and extractive fallback is disabled. "
+                    "Inspect accepted evidence passages directly."
+                ),
+            )
+
         system_prompt, user_prompt = build_rag_prompt(clean_query, retrieval_results)
 
         try:
@@ -304,3 +320,43 @@ class GenerationService:
                     "Inspect retrieval_results for the retrieved source passages."
                 ),
             )
+
+    def generate_answer(
+        self,
+        query: str,
+        top_k: int | None = None,
+        strategy: str = "vector",
+        dense_weight: float | None = None,
+        bm25_weight: float | None = None,
+        rrf_constant: int | None = None,
+        rerank: bool | None = None,
+        initial_top_k: int | None = None,
+        use_extractive_fallback: bool = True,
+    ) -> GenerationResponse:
+        """Retrieve relevant passages and generate a grounded answer via Ollama or fallback."""
+        clean_query = query.strip() if query else ""
+        if not clean_query:
+            raise ValueError("Query must not be empty.")
+
+        clean_strategy = strategy.strip() if strategy else ""
+        settings = get_settings()
+        use_rerank = settings.reranking_enabled if rerank is None else rerank
+        default_k = settings.final_top_k if use_rerank else settings.default_top_k
+        resolved_top_k = default_k if top_k is None else top_k
+
+        retrieval_results = self.retrieval_service.search(
+            query=clean_query,
+            strategy=clean_strategy,
+            top_k=resolved_top_k,
+            rerank=use_rerank,
+            initial_top_k=initial_top_k,
+            dense_weight=dense_weight,
+            bm25_weight=bm25_weight,
+            rrf_constant=rrf_constant,
+        )
+        return self.generate_from_evidence(
+            query=clean_query,
+            retrieval_results=retrieval_results,
+            use_extractive_fallback=use_extractive_fallback,
+            allow_llm=True,
+        )

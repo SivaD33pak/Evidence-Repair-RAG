@@ -155,6 +155,11 @@ class Settings(BaseSettings):
     repair_max_subquestion_chars: int = 200
     repair_broader_top_k: int = 20
 
+    # Phase 12: Agentic orchestration minimal hard limits (expanded in Phase 14)
+    max_repair_attempts: int = 3
+    max_llm_calls: int = 6
+    agentic_cross_strategy_probes: bool = True
+
     # Optional project-local model cache paths (keeps downloads off C: drive)
     hf_home: str | None = None
     sentence_transformers_home: str | None = None
@@ -227,6 +232,10 @@ class Settings(BaseSettings):
             raise ValueError("REPAIR_MAX_SUBQUESTION_CHARS must be greater than 0.")
         if self.repair_broader_top_k < 1:
             raise ValueError("REPAIR_BROADER_TOP_K must be >= 1.")
+        if self.max_repair_attempts < 1:
+            raise ValueError("MAX_REPAIR_ATTEMPTS must be >= 1.")
+        if self.max_llm_calls < 1:
+            raise ValueError("MAX_LLM_CALLS must be >= 1.")
         return self
 
     def apply_cache_environment(self) -> None:

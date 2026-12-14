@@ -3,33 +3,36 @@
 import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import or_, select
-from sqlalchemy.exc import SQLAlchemyError
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from backend.app.api.dependencies import (
+    get_agentic_orchestrator,
     get_evidence_inspector,
     get_failure_diagnoser,
     get_retrieval_service,
 )
 from backend.app.config import Settings, get_settings
 from backend.app.database import get_db
-from backend.app.models.chunk import Chunk
+from backend.app.schemas.agentic import (
+    AgenticAnswerRequest,
+    AgenticAnswerResponse,
+    WorkflowDetailResponse,
+    WorkflowListResponse,
+    WorkflowTraceResponse,
+)
 from backend.app.schemas.diagnosis import FailureDiagnoseRequest, FailureDiagnoseResponse
 from backend.app.schemas.evidence import EvidenceInspectRequest, EvidenceInspectResponse
-from backend.app.schemas.retrieval import RetrievalResult
-from backend.app.services.bm25_service import tokenize
+from backend.app.services import workflow_logger
+from backend.app.services.agentic_orchestrator import AgenticOrchestrator
+from backend.app.services.diagnostic_probes import collect_read_only_diagnostic_context
 from backend.app.services.embedding_service import EmbeddingError
-from backend.app.services.evidence_inspector import (
-    EvidenceInspector,
-    extract_content_tokens,
-    interpret_chunk_relevance,
-)
+from backend.app.services.evidence_inspector import EvidenceInspector
 from backend.app.services.failure_diagnoser import FailureDiagnoser
 from backend.app.services.reranking_service import RerankingError
 from backend.app.services.retrieval_service import InvalidStrategyError, RetrievalService
 from backend.app.services.vector_store import VectorStoreError
+from backend.app.services.workflow_logger import WorkflowNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -90,99 +93,6 @@ def inspect_retrieved_evidence(
     )
 
 
-def _collect_read_only_diagnostic_context(
-    *,
-    payload: FailureDiagnoseRequest,
-    resolved_top_k: int,
-    retrieved_chunks: list[RetrievalResult],
-    original_chunk_ids: list[str],
-    retrieval_service: RetrievalService,
-    db: Session,
-    settings: Settings,
-) -> dict[str, Any]:
-    """Gather optional read-only cross-strategy, expanded-K, and neighbor chunk signals."""
-    context: dict[str, Any] = {"cross_strategy_probed": True}
-    probe_notes: list[str] = []
-    original_id_set = set(original_chunk_ids)
-
-    if payload.strategy == "vector":
-        try:
-            bm25_hits = retrieval_service.search(
-                query=payload.query, strategy="bm25", top_k=resolved_top_k, rerank=False
-            )
-            context["bm25_probe_count"] = len(bm25_hits)
-        except (InvalidStrategyError, ValueError, EmbeddingError, VectorStoreError) as exc:
-            probe_notes.append(f"bm25_probe_skipped: {exc}")
-    elif payload.strategy == "bm25":
-        try:
-            vector_hits = retrieval_service.search(
-                query=payload.query, strategy="vector", top_k=resolved_top_k, rerank=False
-            )
-            context["vector_probe_count"] = len(vector_hits)
-        except (InvalidStrategyError, ValueError, EmbeddingError, VectorStoreError) as exc:
-            probe_notes.append(f"vector_probe_skipped: {exc}")
-    elif not retrieved_chunks:
-        for modality, key in (("vector", "vector_probe_count"), ("bm25", "bm25_probe_count")):
-            try:
-                hits = retrieval_service.search(
-                    query=payload.query, strategy=modality, top_k=resolved_top_k, rerank=False
-                )
-                context[key] = len(hits)
-            except (InvalidStrategyError, ValueError, EmbeddingError, VectorStoreError) as exc:
-                probe_notes.append(f"{modality}_probe_skipped: {exc}")
-
-    expanded_k = min(
-        max(resolved_top_k + 1, settings.rerank_candidates * 2),
-        resolved_top_k * settings.diagnosis_expanded_k_multiplier,
-    )
-    if expanded_k > resolved_top_k:
-        try:
-            expanded_hits = retrieval_service.search(
-                query=payload.query,
-                strategy=payload.strategy,
-                top_k=expanded_k,
-                rerank=False,
-                dense_weight=payload.dense_weight,
-                bm25_weight=payload.bm25_weight,
-                rrf_constant=payload.rrf_constant,
-            )
-            context["expanded_k_candidate_count"] = len(expanded_hits)
-            query_content = extract_content_tokens(payload.query)
-            new_relevant_hits = []
-            for candidate in expanded_hits:
-                if candidate.chunk_id in original_id_set:
-                    continue
-                cand_tokens = frozenset(tokenize(candidate.text))
-                overlap = (
-                    len(query_content & cand_tokens) / len(query_content)
-                    if query_content
-                    else 0.0
-                )
-                if interpret_chunk_relevance(candidate, overlap) >= settings.evidence_min_relevance:
-                    new_relevant_hits.append(candidate)
-            context["expanded_k_found_new_candidates"] = bool(new_relevant_hits)
-        except (InvalidStrategyError, ValueError, EmbeddingError, VectorStoreError) as exc:
-            probe_notes.append(f"expanded_k_probe_skipped: {exc}")
-
-    neighbor_filters = [
-        (Chunk.document_id == c.document_id)
-        & (Chunk.chunk_index.in_([c.chunk_index - 1, c.chunk_index + 1]))
-        for c in retrieved_chunks
-        if c.chunk_index is not None and c.chunk_index >= 0
-    ]
-    if neighbor_filters:
-        try:
-            neighbor_ids = db.scalars(select(Chunk.id).where(or_(*neighbor_filters))).all()
-            missing_neighbors = [nid for nid in neighbor_ids if nid not in original_id_set]
-            context["missing_adjacent_neighbor_count"] = len(set(missing_neighbors))
-        except SQLAlchemyError as exc:
-            probe_notes.append(f"adjacent_neighbor_probe_skipped: {exc}")
-
-    if probe_notes:
-        context["probe_notes"] = probe_notes
-    return context
-
-
 @router.post("/diagnose", response_model=FailureDiagnoseResponse)
 def diagnose_retrieval_failure(
     payload: FailureDiagnoseRequest,
@@ -231,14 +141,18 @@ def diagnose_retrieval_failure(
 
     diagnostic_context: dict[str, Any] | None = None
     if payload.enable_cross_strategy_probes and not inspection_result.is_sufficient:
-        diagnostic_context = _collect_read_only_diagnostic_context(
-            payload=payload,
+        diagnostic_context, _ = collect_read_only_diagnostic_context(
+            query=payload.query,
+            strategy=payload.strategy,
             resolved_top_k=resolved_top_k,
             retrieved_chunks=retrieved_chunks,
             original_chunk_ids=original_chunk_ids,
             retrieval_service=retrieval_service,
             db=db,
             settings=settings,
+            dense_weight=payload.dense_weight,
+            bm25_weight=payload.bm25_weight,
+            rrf_constant=payload.rrf_constant,
         )
 
     diagnosis = failure_diagnoser.diagnose_failure(
@@ -266,3 +180,68 @@ def diagnose_retrieval_failure(
         explanation=diagnosis.explanation,
         diagnosis_method=diagnosis.diagnosis_method,
     )
+
+
+@router.post("/answer", response_model=AgenticAnswerResponse)
+def run_agentic_answer(
+    payload: AgenticAnswerRequest,
+    orchestrator: Annotated[AgenticOrchestrator, Depends(get_agentic_orchestrator)],
+) -> AgenticAnswerResponse:
+    """Execute the complete Phase 12 Evidence-Repair RAG workflow."""
+    try:
+        return orchestrator.run_workflow(payload)
+    except (InvalidStrategyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get("/workflows", response_model=WorkflowListResponse)
+def list_stored_workflows(
+    db: Annotated[Session, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    workflow_status: Annotated[str | None, Query()] = None,
+) -> WorkflowListResponse:
+    """List persisted Evidence-Repair workflows ordered newest-first."""
+    rows, total = workflow_logger.list_workflows(
+        db,
+        limit=limit,
+        offset=offset,
+        workflow_status=workflow_status,
+    )
+    summaries = [workflow_logger.to_workflow_summary(row) for row in rows]
+    return WorkflowListResponse(workflows=summaries, total=total)
+
+
+@router.get("/workflows/{workflow_id}", response_model=WorkflowDetailResponse)
+def get_stored_workflow(
+    workflow_id: str,
+    db: Annotated[Session, Depends(get_db)],
+) -> WorkflowDetailResponse:
+    """Retrieve full persisted workflow details without re-running retrieval or LLMs."""
+    try:
+        row = workflow_logger.get_workflow(db, workflow_id)
+    except WorkflowNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    return workflow_logger.to_workflow_detail(row)
+
+
+@router.get("/workflows/{workflow_id}/trace", response_model=WorkflowTraceResponse)
+def get_stored_workflow_trace(
+    workflow_id: str,
+    db: Annotated[Session, Depends(get_db)],
+) -> WorkflowTraceResponse:
+    """Retrieve chronological workflow steps and repair attempts for a workflow."""
+    try:
+        row = workflow_logger.get_workflow(db, workflow_id)
+    except WorkflowNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    return workflow_logger.to_workflow_trace(row)

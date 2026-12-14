@@ -1,5 +1,21 @@
 """Pydantic schemas for Evidence-Repair RAG."""
 
+from backend.app.schemas.agentic import (
+    ALLOWED_WORKFLOW_TRANSITIONS,
+    AgenticAnswerRequest,
+    AgenticAnswerResponse,
+    InvalidWorkflowTransitionError,
+    MinimalBudgetState,
+    PreliminaryVerificationResult,
+    RepairAttemptRecord,
+    WorkflowDetailResponse,
+    WorkflowListResponse,
+    WorkflowState,
+    WorkflowStatus,
+    WorkflowStepResponse,
+    WorkflowSummary,
+    WorkflowTraceResponse,
+)
 from backend.app.schemas.chunk import ChunkResponse
 from backend.app.schemas.dataset import (
     Answerability,
@@ -66,6 +82,9 @@ from backend.app.schemas.retrieval import (
 )
 
 __all__ = [
+    "ALLOWED_WORKFLOW_TRANSITIONS",
+    "AgenticAnswerRequest",
+    "AgenticAnswerResponse",
     "Answerability",
     "ChunkResponse",
     "DatasetCreate",
@@ -93,6 +112,9 @@ __all__ = [
     "GenerationRequest",
     "GenerationResponse",
     "InspectionMode",
+    "InvalidWorkflowTransitionError",
+    "MinimalBudgetState",
+    "PreliminaryVerificationResult",
     "QuestionCreate",
     "QuestionDeleteResponse",
     "QuestionEvaluationResult",
@@ -100,6 +122,7 @@ __all__ = [
     "QuestionType",
     "QuestionUpdate",
     "RepairActionType",
+    "RepairAttemptRecord",
     "RepairExecuteRequest",
     "RepairExecutionResult",
     "RepairPlan",
@@ -112,4 +135,11 @@ __all__ = [
     "SourceCitation",
     "VectorSearchRequest",
     "VectorSearchResponse",
+    "WorkflowDetailResponse",
+    "WorkflowListResponse",
+    "WorkflowState",
+    "WorkflowStatus",
+    "WorkflowStepResponse",
+    "WorkflowSummary",
+    "WorkflowTraceResponse",
 ]

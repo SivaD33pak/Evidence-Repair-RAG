@@ -511,3 +511,160 @@ def test_repair_execute_endpoint_happy_paths_and_validation(
         json={"query": "minimum CGPA", "strategy": "rrf", "top_k": 2},
     )
     assert mode_a.status_code == 200
+
+
+def test_agentic_answer_and_workflow_trace_persistence(agentic_client: TestClient) -> None:
+    """POST /agentic/answer persists full workflow, steps, and attempts reloadable via GET."""
+    _upload_sample_doc(agentic_client)
+
+    # 1. Happy path: sufficient initial evidence skips repair
+    happy = agentic_client.post(
+        "/agentic/answer",
+        json={
+            "query": "What minimum CGPA and workshop attendance are required?",
+            "retrieval_strategy": "hybrid",
+            "top_k": 3,
+            "enable_reranking": False,
+            "enable_repair": True,
+        },
+    )
+    assert happy.status_code == 200
+    happy_body = happy.json()
+    wf_id = happy_body["workflow_id"]
+    assert happy_body["workflow_status"] == "completed"
+    assert happy_body["repair_attempts"] == []
+    assert happy_body["inspection_result"]["is_sufficient"] is True
+    assert len(happy_body["initial_evidence"]) == 1
+    assert len(happy_body["accepted_evidence"]) == 1
+    assert len(happy_body["citations"]) == 1
+    assert happy_body["budget_summary"]["repair_attempts_used"] == 0
+
+    # 2. Repair disabled on insufficient evidence -> honest abstention
+    abstain = agentic_client.post(
+        "/agentic/answer",
+        json={
+            "query": "What is the campus swimming pool timing?",
+            "retrieval_strategy": "hybrid",
+            "top_k": 3,
+            "enable_repair": False,
+        },
+    )
+    assert abstain.status_code == 200
+    abstain_body = abstain.json()
+    assert abstain_body["workflow_status"] == "abstained"
+    assert abstain_body["abstention_reason"] is not None
+    assert abstain_body["repair_attempts"] == []
+
+    # 3. Validation errors -> 400 / 422
+    assert agentic_client.post("/agentic/answer", json={"query": "  "}).status_code == 422
+    assert (
+        agentic_client.post(
+            "/agentic/answer",
+            json={"query": "What is CGPA?", "retrieval_strategy": "bad_strat"},
+        ).status_code
+        == 400
+    )
+
+    # 4. Reload persisted workflows & trace from SQLite
+    list_resp = agentic_client.get("/agentic/workflows")
+    assert list_resp.status_code == 200
+    assert list_resp.json()["total"] == 2
+    listed_ids = {item["workflow_id"] for item in list_resp.json()["workflows"]}
+    assert listed_ids == {wf_id, abstain_body["workflow_id"]}
+
+    detail_resp = agentic_client.get(f"/agentic/workflows/{wf_id}")
+    assert detail_resp.status_code == 200
+    detail = detail_resp.json()
+    assert detail["workflow_id"] == wf_id
+    assert detail["workflow_status"] == "completed"
+    assert detail["final_answer"] == happy_body["final_answer"]
+    assert len(detail["initial_retrieval"]) == 1
+
+    trace_resp = agentic_client.get(f"/agentic/workflows/{wf_id}/trace")
+    assert trace_resp.status_code == 200
+    trace = trace_resp.json()
+    assert [step["step_name"] for step in trace["steps"]] == [
+        "create_workflow",
+        "initial_retrieval",
+        "inspect_evidence",
+        "generate_answer",
+    ]
+
+    assert agentic_client.get("/agentic/workflows/wf_does_not_exist").status_code == 404
+    assert agentic_client.get("/agentic/workflows/wf_does_not_exist/trace").status_code == 404
+
+    # 5. Mode A remains intact
+    mode_a_gen = agentic_client.post(
+        "/generation/answer",
+        json={"query": "What is the minimum CGPA?", "top_k": 3, "use_extractive_fallback": True},
+    )
+    assert mode_a_gen.status_code == 200
+    assert "answer" in mode_a_gen.json()
+
+
+def test_agentic_answer_repair_path_and_trace_serialization(
+    agentic_client: TestClient,
+) -> None:
+    """POST /agentic/answer executes repair and serializes repair_attempts in detail & trace."""
+    r1 = agentic_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "placement.txt",
+                b"Placement eligibility requires a minimum cumulative CGPA of 7.5.",
+                "text/plain",
+            )
+        },
+    )
+    assert r1.status_code == 201
+    r2 = agentic_client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "library.txt",
+                b"Library borrowing period for books is 14 days with a valid student ID.",
+                "text/plain",
+            )
+        },
+    )
+    assert r2.status_code == 201
+
+    resp = agentic_client.post(
+        "/agentic/answer",
+        json={
+            "query": "What is the minimum CGPA and what is the library borrowing period?",
+            "retrieval_strategy": "hybrid",
+            "top_k": 1,
+            "enable_reranking": False,
+            "enable_repair": True,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    wf_id = body["workflow_id"]
+    assert body["workflow_status"] == "completed"
+    assert len(body["initial_evidence"]) == 1
+    assert len(body["accepted_evidence"]) == 2
+    assert len(body["repair_attempts"]) == 1
+    assert body["repair_attempts"][0]["accepted"] is True
+    assert body["repair_attempts"][0]["repair_plan"]["selected_action"] == "query_decomposition"
+    assert body["inspection_result"]["is_sufficient"] is True
+
+    detail_resp = agentic_client.get(f"/agentic/workflows/{wf_id}")
+    assert detail_resp.status_code == 200
+    detail = detail_resp.json()
+    assert len(detail["repair_attempts"]) == 1
+    assert detail["repair_attempts"][0]["accepted"] is True
+    assert detail["repair_attempts"][0]["repair_plan"]["selected_action"] == "query_decomposition"
+
+    trace_resp = agentic_client.get(f"/agentic/workflows/{wf_id}/trace")
+    assert trace_resp.status_code == 200
+    trace = trace_resp.json()
+    assert len(trace["repair_attempts"]) == 1
+    step_names = [s["step_name"] for s in trace["steps"]]
+    assert "diagnose_failure" in step_names
+    assert "plan_repair" in step_names
+    assert "budget_check" in step_names
+    assert "execute_repair" in step_names
+    assert "verify_evidence" in step_names
+    assert step_names[-1] == "generate_answer"
