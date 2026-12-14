@@ -13,6 +13,7 @@ from backend.app.services.agentic_orchestrator import AgenticOrchestrator
 from backend.app.services.bm25_service import BM25Service
 from backend.app.services.embedding_service import EmbeddingService
 from backend.app.services.evidence_inspector import EvidenceInspector
+from backend.app.services.evidence_verifier import EvidenceVerifier
 from backend.app.services.failure_diagnoser import FailureDiagnoser
 from backend.app.services.generation_service import GenerationService
 from backend.app.services.repair_executor import RepairExecutor
@@ -193,6 +194,17 @@ def get_repair_executor(
     )
 
 
+def get_evidence_verifier(
+    settings: Annotated[Settings, Depends(get_settings)],
+    evidence_inspector: Annotated[EvidenceInspector, Depends(get_evidence_inspector)],
+) -> EvidenceVerifier:
+    """Provide a Phase 13 EvidenceVerifier wired with configured thresholds."""
+    return EvidenceVerifier(
+        settings=settings,
+        evidence_inspector=evidence_inspector,
+    )
+
+
 def get_agentic_orchestrator(
     retrieval_service: Annotated[RetrievalService, Depends(get_retrieval_service)],
     generation_service: Annotated[GenerationService, Depends(get_generation_service)],
@@ -200,10 +212,11 @@ def get_agentic_orchestrator(
     failure_diagnoser: Annotated[FailureDiagnoser, Depends(get_failure_diagnoser)],
     repair_planner: Annotated[RepairPlanner, Depends(get_repair_planner)],
     repair_executor: Annotated[RepairExecutor, Depends(get_repair_executor)],
+    evidence_verifier: Annotated[EvidenceVerifier, Depends(get_evidence_verifier)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AgenticOrchestrator:
-    """Provide a Phase 12 AgenticOrchestrator wired with all Mode B services."""
+    """Provide a Phase 13 AgenticOrchestrator wired with all Mode B services."""
     return AgenticOrchestrator(
         retrieval_service=retrieval_service,
         generation_service=generation_service,
@@ -211,6 +224,7 @@ def get_agentic_orchestrator(
         failure_diagnoser=failure_diagnoser,
         repair_planner=repair_planner,
         repair_executor=repair_executor,
+        evidence_verifier=evidence_verifier,
         db=db,
         settings=settings,
     )

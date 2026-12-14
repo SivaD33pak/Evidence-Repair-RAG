@@ -34,6 +34,8 @@ class EvidenceInspectionResult(BaseModel):
     quality_issues: list[str] = Field(default_factory=list)
     fallback_used: bool = False
     fallback_reason: str | None = None
+    model_name: str | None = None
+    prompt_version: str | None = None
 
 
 class EvidenceInspectRequest(BaseModel):

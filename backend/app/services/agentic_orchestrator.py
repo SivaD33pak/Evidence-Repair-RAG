@@ -21,7 +21,6 @@ from backend.app.schemas.agentic import (
     AgenticAnswerRequest,
     AgenticAnswerResponse,
     MinimalBudgetState,
-    PreliminaryVerificationResult,
     RepairAttemptRecord,
     WorkflowState,
     WorkflowStatus,
@@ -31,8 +30,14 @@ from backend.app.schemas.evidence import EvidenceInspectionResult, InspectionMod
 from backend.app.schemas.generation import GenerationResponse, SourceCitation
 from backend.app.schemas.repair import RepairExecutionResult
 from backend.app.schemas.retrieval import RetrievalResult
+from backend.app.schemas.verification import (
+    AbstentionReason,
+    StopReason,
+    VerificationResult,
+)
 from backend.app.services.diagnostic_probes import collect_read_only_diagnostic_context
 from backend.app.services.evidence_inspector import EvidenceInspector
+from backend.app.services.evidence_verifier import EvidenceVerifier
 from backend.app.services.failure_diagnoser import FailureDiagnoser
 from backend.app.services.generation_service import (
     GenerationService,
@@ -45,7 +50,7 @@ from backend.app.services.workflow_logger import WorkflowLogger
 
 logger = logging.getLogger(__name__)
 
-# Optional Phase 13 verifier callback signature for clean drop-in upgrade.
+# Optional verifier callback signature (supports Phase 15 Ablation 4 injection).
 VerifierFn = Callable[
     [
         str,
@@ -54,107 +59,17 @@ VerifierFn = Callable[
         EvidenceInspectionResult,
         EvidenceInspectionResult,
     ],
-    PreliminaryVerificationResult,
+    VerificationResult,
 ]
-
-
-def _preliminary_verify_repair(
-    query: str,
-    previous_evidence: list[RetrievalResult],
-    repaired_evidence: list[RetrievalResult],
-    previous_inspection: EvidenceInspectionResult,
-    repaired_inspection: EvidenceInspectionResult,
-) -> PreliminaryVerificationResult:
-    """Minimal Phase 12 before/after comparison stub (upgraded in Phase 13)."""
-    prev_support = set(previous_inspection.supporting_chunk_ids)
-    new_support = set(repaired_inspection.supporting_chunk_ids)
-    added_supporting = [
-        cid for cid in repaired_inspection.supporting_chunk_ids if cid not in prev_support
-    ]
-    removed_supporting = [
-        cid for cid in previous_inspection.supporting_chunk_ids if cid not in new_support
-    ]
-
-    prev_composite = (
-        previous_inspection.relevance_score
-        + previous_inspection.coverage_score
-        + previous_inspection.completeness_score
-    ) / 3.0
-    new_composite = (
-        repaired_inspection.relevance_score
-        + repaired_inspection.coverage_score
-        + repaired_inspection.completeness_score
-    ) / 3.0
-    improvement_score = round(new_composite - prev_composite, 4)
-
-    introduced_contradiction = (
-        repaired_inspection.has_contradictions and not previous_inspection.has_contradictions
-    )
-    empty_regression = bool(previous_evidence) and not repaired_evidence
-
-    if introduced_contradiction or empty_regression:
-        improved = False
-    elif repaired_inspection.is_sufficient and not previous_inspection.is_sufficient:
-        improved = True
-    else:
-        coverage_gain = repaired_inspection.coverage_score - previous_inspection.coverage_score
-        completeness_gain = (
-            repaired_inspection.completeness_score - previous_inspection.completeness_score
-        )
-        improved = (
-            (improvement_score > 0.02 and len(removed_supporting) <= len(added_supporting))
-            or (coverage_gain > 0.05)
-            or (completeness_gain > 0.05)
-            or (bool(added_supporting) and len(new_support) > len(prev_support))
-        )
-
-    if improved and repaired_inspection.is_sufficient:
-        decision = "accept"
-        explanation = (
-            f"Preliminary verification accepted repair for '{query[:60]}': "
-            f"evidence is now sufficient (coverage {previous_inspection.coverage_score:.2f} -> "
-            f"{repaired_inspection.coverage_score:.2f})."
-        )
-    elif improved:
-        decision = "continue"
-        explanation = (
-            f"Preliminary verification observed improvement (delta={improvement_score:+.3f}, "
-            f"+{len(added_supporting)} supporting chunk(s)), but evidence remains incomplete."
-        )
-    else:
-        decision = "reject"
-        reason = (
-            "introduced contradictions"
-            if introduced_contradiction
-            else ("returned empty evidence" if empty_regression else "no meaningful gain")
-        )
-        explanation = (
-            f"Preliminary verification rejected repair ({reason}); "
-            "preserving previous evidence."
-        )
-
-    return PreliminaryVerificationResult(
-        improved=improved,
-        improvement_score=improvement_score,
-        previous_coverage=previous_inspection.coverage_score,
-        new_coverage=repaired_inspection.coverage_score,
-        previous_relevance=previous_inspection.relevance_score,
-        new_relevance=repaired_inspection.relevance_score,
-        new_supporting_chunk_ids=added_supporting,
-        removed_chunk_ids=removed_supporting,
-        decision=decision,
-        explanation=explanation,
-        is_preliminary=True,
-    )
 
 
 def _select_abstention_reason(
     *,
-    stop_reason: str | None,
+    stop_reason: StopReason | None,
     latest_inspection: EvidenceInspectionResult | None,
     current_results: list[RetrievalResult],
     repair_attempts: list[RepairAttemptRecord],
-) -> str:
+) -> AbstentionReason:
     """Determine explicit abstention_reason without fabricating claims."""
     if stop_reason == "budget_exhausted":
         return "budget_exhausted"
@@ -171,8 +86,9 @@ def _select_abstention_reason(
 
 def _build_abstention_answer(
     *,
-    abstention_reason: str,
+    abstention_reason: AbstentionReason,
     latest_inspection: EvidenceInspectionResult | None,
+    supporting_chunks: list[RetrievalResult] | None = None,
 ) -> str:
     """Build a transparent, non-speculative abstention response."""
     missing = (
@@ -181,24 +97,37 @@ def _build_abstention_answer(
         else "required supporting details"
     )
     if abstention_reason == "evidence_contradictory":
-        return (
+        base = (
             "Abstaining from answering: the retrieved passages contain conflicting "
             "information that cannot be resolved safely from the available evidence."
         )
-    if abstention_reason == "evidence_not_found":
-        return (
+    elif abstention_reason == "evidence_not_found":
+        base = (
             "Abstaining from answering: no sufficient supporting passages were found in "
             "the indexed documents for this question."
         )
-    if abstention_reason == "budget_exhausted":
-        return (
+    elif abstention_reason == "budget_exhausted":
+        base = (
             "Abstaining from a definitive answer: the workflow reached its execution "
             f"budget before gathering sufficient evidence for {missing}."
         )
-    return (
-        "Abstaining from a definitive answer: available retrieved passages remain "
-        f"insufficient to reliably answer ({missing})."
-    )
+    elif abstention_reason == "repair_attempts_unsuccessful":
+        base = (
+            "Abstaining from a definitive answer: targeted retrieval repair attempts "
+            f"did not yield sufficient evidence for {missing}."
+        )
+    else:
+        base = (
+            "Abstaining from a definitive answer: available retrieved passages remain "
+            f"insufficient to reliably answer ({missing})."
+        )
+
+    if supporting_chunks:
+        refs = "; ".join(
+            f"[{c.chunk_id}] ({c.document_name})" for c in supporting_chunks[:3]
+        )
+        return f"{base} Partial supporting passage(s) found: {refs}."
+    return base
 
 
 class AgenticOrchestrator:
@@ -215,6 +144,7 @@ class AgenticOrchestrator:
         repair_executor: RepairExecutor,
         db: Session,
         settings: Settings | None = None,
+        evidence_verifier: EvidenceVerifier | None = None,
         verifier: VerifierFn | None = None,
     ) -> None:
         self.retrieval_service = retrieval_service
@@ -226,7 +156,11 @@ class AgenticOrchestrator:
         self.db = db
         self.settings = get_settings() if settings is None else settings
         self.logger_service = WorkflowLogger(db)
-        self._verifier: VerifierFn = verifier or _preliminary_verify_repair
+        self.evidence_verifier = evidence_verifier or EvidenceVerifier(
+            settings=self.settings,
+            evidence_inspector=self.evidence_inspector,
+        )
+        self._verifier: VerifierFn = verifier or self.evidence_verifier.verify_repair
 
     def _safe_inspection_mode(
         self,
@@ -321,6 +255,7 @@ class AgenticOrchestrator:
             "planner_mode": request.planner_mode or self.repair_planner.planner_mode,
             "max_repair_attempts": self.settings.max_repair_attempts,
             "max_llm_calls": self.settings.max_llm_calls,
+            "max_consecutive_no_improvement": self.settings.max_consecutive_no_improvement,
         }
 
         step_counter = [0]
@@ -341,12 +276,12 @@ class AgenticOrchestrator:
 
         active_step_name = "initial_retrieval"
         active_step_t0 = time.perf_counter()
-        stop_reason: str | None = None
+        stop_reason: StopReason | None = None
         final_answer = ""
         citations: list[SourceCitation] = []
         generation_model: str | None = None
         fallback_used = False
-        abstention_reason: str | None = None
+        abstention_reason: AbstentionReason | None = None
 
         try:
             # Step 2: Initial Retrieval
@@ -429,6 +364,7 @@ class AgenticOrchestrator:
             latest_inspection = initial_inspection
             if not latest_inspection.is_sufficient and request.enable_repair:
                 needs_diagnosis = True
+                consecutive_no_improvement = 0
                 while True:
                     # Step 4: Failure Diagnosis
                     if needs_diagnosis:
@@ -528,7 +464,9 @@ class AgenticOrchestrator:
                             started_perf=active_step_t0,
                         )
                         if budget_state.remaining_attempts <= 0:
-                            stop_reason = "budget_exhausted"
+                            stop_reason = "max_repair_attempts_reached"
+                        else:
+                            stop_reason = "no_valid_action"
                         break
 
                     if (
@@ -560,6 +498,7 @@ class AgenticOrchestrator:
                             output_payload={"reason": "Duplicate action blocked by orchestrator."},
                             started_perf=active_step_t0,
                         )
+                        stop_reason = "no_valid_action"
                         break
 
                     self._record_step(
@@ -645,6 +584,7 @@ class AgenticOrchestrator:
                     state.transition_to(WorkflowStatus.EXECUTING_REPAIR)
                     state.current_iteration += 1
                     budget_state.repair_attempts_used += 1
+                    prev_query = state.current_query
 
                     exec_result: RepairExecutionResult = self.repair_executor.execute_repair(
                         query=state.original_query,
@@ -678,7 +618,7 @@ class AgenticOrchestrator:
                         error_message=exec_result.error_message,
                     )
 
-                    # Step 8: Preliminary Evidence Verification
+                    # Step 8: Evidence Verification (Phase 13 7-dimension verifier)
                     active_step_name = "verify_evidence"
                     active_step_t0 = time.perf_counter()
                     state.transition_to(WorkflowStatus.VERIFYING)
@@ -733,6 +673,39 @@ class AgenticOrchestrator:
                         attempt=attempt_record,
                     )
 
+                    # Step 9: Decide Next Step & Enforce Stopping Conditions
+                    if verification.decision == "accept":
+                        state.current_results = list(exec_result.retrieved_chunks)
+                        state.inspection_history.append(repaired_inspection)
+                        state.accepted_chunk_ids = list(
+                            repaired_inspection.supporting_chunk_ids
+                        )
+                        latest_inspection = repaired_inspection
+                        consecutive_no_improvement = 0
+                        stop_reason = "evidence_sufficient"
+                    elif verification.decision == "continue":
+                        state.current_results = list(exec_result.retrieved_chunks)
+                        state.inspection_history.append(repaired_inspection)
+                        state.accepted_chunk_ids = list(
+                            repaired_inspection.supporting_chunk_ids
+                        )
+                        latest_inspection = repaired_inspection
+                        consecutive_no_improvement = 0
+                        needs_diagnosis = True
+                        if budget_state.remaining_attempts <= 0:
+                            stop_reason = "max_repair_attempts_reached"
+                    else:
+                        # Reject degraded/unchanged repair without losing previous valid evidence.
+                        state.current_query = prev_query
+                        consecutive_no_improvement += 1
+                        if (
+                            consecutive_no_improvement
+                            >= self.settings.max_consecutive_no_improvement
+                        ):
+                            stop_reason = "consecutive_no_improvement"
+                        elif budget_state.remaining_attempts <= 0:
+                            stop_reason = "max_repair_attempts_reached"
+
                     self._record_step(
                         workflow_id=workflow_id,
                         step_counter=step_counter,
@@ -741,34 +714,21 @@ class AgenticOrchestrator:
                         input_payload={"attempt_number": state.current_iteration},
                         output_payload={
                             "improved": verification.improved,
+                            "outcome": verification.outcome,
                             "decision": verification.decision,
                             "improvement_score": verification.improvement_score,
                             "accepted": attempt_accepted,
+                            "new_supporting_chunk_ids": verification.new_supporting_chunk_ids,
+                            "removed_chunk_ids": verification.removed_chunk_ids,
+                            "consecutive_no_improvement": consecutive_no_improvement,
+                            "stop_reason": stop_reason,
+                            "model_name": verification.model_name,
+                            "prompt_version": verification.prompt_version,
                         },
                         started_perf=active_step_t0,
                     )
 
-                    # Step 9: Decide Next Step
-                    if verification.decision == "accept":
-                        state.current_results = list(exec_result.retrieved_chunks)
-                        state.inspection_history.append(repaired_inspection)
-                        state.accepted_chunk_ids = list(
-                            repaired_inspection.supporting_chunk_ids
-                        )
-                        latest_inspection = repaired_inspection
-                        break
-
-                    if verification.decision == "continue":
-                        state.current_results = list(exec_result.retrieved_chunks)
-                        state.inspection_history.append(repaired_inspection)
-                        state.accepted_chunk_ids = list(
-                            repaired_inspection.supporting_chunk_ids
-                        )
-                        latest_inspection = repaired_inspection
-                        needs_diagnosis = True
-
-                    if budget_state.remaining_attempts <= 0:
-                        stop_reason = "budget_exhausted"
+                    if stop_reason is not None:
                         break
 
             # Step 10: Grounded Generation or Honest Abstention
@@ -803,11 +763,20 @@ class AgenticOrchestrator:
                     current_results=state.current_results,
                     repair_attempts=state.repair_attempts,
                 )
+                supporting_set = (
+                    set(latest_inspection.supporting_chunk_ids)
+                    if latest_inspection is not None
+                    else set()
+                )
+                supporting_chunks = [
+                    c for c in state.current_results if c.chunk_id in supporting_set
+                ]
                 final_answer = _build_abstention_answer(
                     abstention_reason=abstention_reason,
                     latest_inspection=latest_inspection,
+                    supporting_chunks=supporting_chunks,
                 )
-                citations = build_source_citations(state.current_results)
+                citations = build_source_citations(supporting_chunks)
                 generation_model = "abstained"
                 fallback_used = False
                 target_status = (
@@ -824,9 +793,11 @@ class AgenticOrchestrator:
                 input_payload={
                     "evidence_sufficient": latest_inspection.is_sufficient,
                     "accepted_chunk_count": len(state.current_results),
+                    "stop_reason": stop_reason,
                 },
                 output_payload={
                     "target_status": target_status.value,
+                    "stop_reason": stop_reason,
                     "abstention_reason": abstention_reason,
                     "generation_model": generation_model,
                     "citation_count": len(citations),
@@ -835,6 +806,7 @@ class AgenticOrchestrator:
             )
 
             # Step 11: Finalize & Persist Trace
+            state.stop_reason = stop_reason
             state.transition_to(target_status)
             total_duration_ms = round((time.perf_counter() - workflow_started) * 1000.0, 2)
             budget_state.total_duration_ms = total_duration_ms
@@ -865,6 +837,7 @@ class AgenticOrchestrator:
                 verification_results=state.verification_history,
                 workflow_status=state.workflow_status,
                 budget_summary=budget_summary,
+                stop_reason=stop_reason,
                 abstention_reason=abstention_reason,
                 generation_model=generation_model,
                 fallback_used=fallback_used,
@@ -881,6 +854,7 @@ class AgenticOrchestrator:
             )
             error_text = f"{active_step_name} failed: {exc}"
             state.error_message = error_text
+            state.stop_reason = "critical_error"
             if state.workflow_status != WorkflowStatus.FAILED:
                 state.transition_to(WorkflowStatus.FAILED)
 
@@ -938,6 +912,7 @@ class AgenticOrchestrator:
                 verification_results=state.verification_history,
                 workflow_status=WorkflowStatus.FAILED,
                 budget_summary=budget_summary,
+                stop_reason="critical_error",
                 abstention_reason=None,
                 generation_model="unavailable",
                 fallback_used=False,

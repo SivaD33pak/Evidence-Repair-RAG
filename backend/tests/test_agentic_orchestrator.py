@@ -21,8 +21,11 @@ from backend.app.schemas.agentic import (
     WorkflowStatus,
 )
 from backend.app.schemas.diagnosis import RepairActionType
+from backend.app.schemas.evidence import EvidenceInspectionResult
 from backend.app.schemas.generation import GenerationResponse, SourceCitation
+from backend.app.schemas.repair import RepairPlan
 from backend.app.schemas.retrieval import RetrievalResult
+from backend.app.schemas.verification import VerificationResult
 from backend.app.services.agentic_orchestrator import AgenticOrchestrator
 from backend.app.services.evidence_inspector import EvidenceInspector
 from backend.app.services.failure_diagnoser import FailureDiagnoser
@@ -335,13 +338,15 @@ def test_orchestrator_rejects_degraded_repair_and_preserves_previous_evidence(
         )
     )
 
-    assert resp.workflow_status == WorkflowStatus.BUDGET_EXHAUSTED
+    assert resp.workflow_status == WorkflowStatus.ABSTAINED
+    assert resp.stop_reason == "max_repair_attempts_reached"
     assert len(resp.repair_attempts) == 1
     assert resp.repair_attempts[0].accepted is False
     assert resp.repair_attempts[0].verification_result.decision == "reject"
+    assert resp.repair_attempts[0].verification_result.is_preliminary is False
     # Previous better evidence is preserved instead of overwritten by empty repair
     assert [c.chunk_id for c in resp.accepted_evidence] == ["c_partial"]
-    assert resp.abstention_reason == "budget_exhausted"
+    assert resp.abstention_reason == "repair_attempts_unsuccessful"
 
 
 def test_orchestrator_enforces_max_repair_attempts_and_max_llm_calls(
@@ -354,6 +359,7 @@ def test_orchestrator_enforces_max_repair_attempts_and_max_llm_calls(
     cfg = Settings(
         max_repair_attempts=2,
         max_llm_calls=1,
+        max_consecutive_no_improvement=3,
         agentic_cross_strategy_probes=False,
         repair_llm_enabled=True,
     )
@@ -372,10 +378,175 @@ def test_orchestrator_enforces_max_repair_attempts_and_max_llm_calls(
         )
     )
 
-    assert resp.workflow_status == WorkflowStatus.BUDGET_EXHAUSTED
+    assert resp.workflow_status == WorkflowStatus.ABSTAINED
+    assert resp.stop_reason == "max_repair_attempts_reached"
     assert len(resp.repair_attempts) <= 2
     assert resp.budget_summary["repair_attempts_used"] <= 2
     assert resp.budget_summary["llm_calls_used"] <= 1
+
+
+def test_orchestrator_stops_on_consecutive_no_improvement_and_budget_exhaustion(
+    db_session: Session,
+) -> None:
+    """Stopping conditions #3 (budget_exhausted) and #5 (consecutive_no_improvement)."""
+    partial_chunk = _chunk(
+        "c_partial",
+        "Placement eligibility requires a minimum cumulative CGPA of 7.5.",
+        score=0.80,
+    )
+    retrieval = _StubRetrievalService(by_strategy={"hybrid": [partial_chunk]})
+    # Condition #5: 2 consecutive non-improving attempts stop before max_repair_attempts=5
+    cfg_consec = Settings(
+        max_repair_attempts=5,
+        max_consecutive_no_improvement=2,
+        max_llm_calls=6,
+        agentic_cross_strategy_probes=False,
+    )
+    orch_consec = _make_orchestrator(
+        db_session=db_session,
+        retrieval_service=retrieval,
+        settings=cfg_consec,
+    )
+    resp_consec = orch_consec.run_workflow(
+        AgenticAnswerRequest(
+            query="What is the minimum CGPA and what is the hostel curfew?",
+            retrieval_strategy="hybrid",
+            top_k=3,
+        )
+    )
+    assert resp_consec.workflow_status == WorkflowStatus.ABSTAINED
+    assert resp_consec.stop_reason == "consecutive_no_improvement"
+    assert resp_consec.abstention_reason == "repair_attempts_unsuccessful"
+    assert len(resp_consec.repair_attempts) == 2
+
+    # Condition #3: MAX_LLM_CALLS exhausted when query_rewriting is requested in Step 6
+    cfg_budget = Settings(
+        max_repair_attempts=3,
+        max_llm_calls=1,
+        agentic_cross_strategy_probes=False,
+        repair_llm_enabled=True,
+    )
+    orch_budget = _make_orchestrator(
+        db_session=db_session,
+        retrieval_service=retrieval,
+        settings=cfg_budget,
+        evidence_inspector=EvidenceInspector(inspection_mode="heuristic"),
+    )
+    # Simulate an LLM-capable Step 3 inspection consuming the single allowed LLM call,
+    # then a planner selecting query_rewriting so Step 6 budget_check denies execution.
+    orch_budget.repair_planner.plan_repair = lambda **_kwargs: RepairPlan(  # type: ignore[method-assign]
+        selected_action=RepairActionType.QUERY_REWRITING,
+        action_parameters={},
+        reason="Rewrite terminology.",
+        expected_improvement="Match corpus phrasing.",
+        estimated_cost=2.5,
+    )
+    resp_budget = orch_budget.run_workflow(
+        AgenticAnswerRequest(
+            query="What is the remuneration policy for research interns?",
+            retrieval_strategy="hybrid",
+            top_k=3,
+            inspection_mode="combined",  # Consumes the 1 allowed LLM call in Step 3
+        )
+    )
+    assert resp_budget.workflow_status == WorkflowStatus.BUDGET_EXHAUSTED
+    assert resp_budget.stop_reason == "budget_exhausted"
+    assert resp_budget.abstention_reason == "budget_exhausted"
+
+
+def test_orchestrator_abstention_reasons_for_incomplete_and_contradictory_evidence(
+    db_session: Session,
+) -> None:
+    """Abstention distinguishes evidence_incomplete and evidence_contradictory."""
+    partial_chunk = _chunk(
+        "c_cgpa",
+        "Placement eligibility requires a minimum cumulative CGPA of 7.5.",
+        score=0.84,
+    )
+    orch_inc = _make_orchestrator(
+        db_session=db_session,
+        retrieval_service=_StubRetrievalService(by_strategy={"hybrid": [partial_chunk]}),
+    )
+    resp_inc = orch_inc.run_workflow(
+        AgenticAnswerRequest(
+            query="What is the minimum CGPA and what is the hostel curfew?",
+            retrieval_strategy="hybrid",
+            top_k=3,
+            enable_repair=False,
+        )
+    )
+    assert resp_inc.workflow_status == WorkflowStatus.ABSTAINED
+    assert resp_inc.abstention_reason == "evidence_incomplete"
+    assert [c.chunk_id for c in resp_inc.citations] == ["c_cgpa"]
+
+    c_con1 = _chunk(
+        "c_con1",
+        "Campus placement eligibility requires a minimum cumulative CGPA of 7.0.",
+        rank=1,
+        score=0.88,
+    )
+    c_con2 = _chunk(
+        "c_con2",
+        "Campus placement eligibility requires a minimum cumulative CGPA of 8.5.",
+        rank=2,
+        score=0.85,
+        chunk_index=1,
+    )
+    orch_con = _make_orchestrator(
+        db_session=db_session,
+        retrieval_service=_StubRetrievalService(by_strategy={"hybrid": [c_con1, c_con2]}),
+    )
+    resp_con = orch_con.run_workflow(
+        AgenticAnswerRequest(
+            query="What minimum CGPA is required for campus placement?",
+            retrieval_strategy="hybrid",
+            top_k=3,
+            enable_repair=False,
+        )
+    )
+    assert resp_con.workflow_status == WorkflowStatus.ABSTAINED
+    assert resp_con.abstention_reason == "evidence_contradictory"
+    assert "conflicting" in resp_con.final_answer.lower()
+
+
+def test_orchestrator_stops_on_critical_error_inside_repair_loop(
+    db_session: Session,
+) -> None:
+    """Stopping condition #6: critical error during repair/verification stops loop cleanly."""
+    partial_chunk = _chunk(
+        "c_cgpa",
+        "Placement eligibility requires a minimum cumulative CGPA of 7.5.",
+        score=0.80,
+    )
+    failing_on_repair = _StubRetrievalService(
+        by_strategy={"hybrid": [partial_chunk]},
+        fail_on_call=2,
+    )
+
+    def _boom_verifier(
+        _q: str,
+        _p: list[RetrievalResult],
+        _r: list[RetrievalResult],
+        _pi: EvidenceInspectionResult,
+        _ri: EvidenceInspectionResult,
+    ) -> VerificationResult:
+        raise RuntimeError("Unexpected verifier failure.")
+
+    orchestrator = _make_orchestrator(
+        db_session=db_session,
+        retrieval_service=failing_on_repair,
+    )
+    orchestrator._verifier = _boom_verifier
+    resp = orchestrator.run_workflow(
+        AgenticAnswerRequest(
+            query="What is the minimum CGPA and what is the hostel curfew?",
+            retrieval_strategy="hybrid",
+            top_k=3,
+        )
+    )
+    assert resp.workflow_status == WorkflowStatus.FAILED
+    assert resp.stop_reason == "critical_error"
+    assert resp.error_message is not None
 
 
 def test_orchestrator_abstains_honestly_when_no_actions_remain(

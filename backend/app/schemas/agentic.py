@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import (
     AliasChoices,
@@ -29,6 +29,11 @@ from backend.app.schemas.retrieval import (
     RetrievalResult,
     _normalize_strategy,
     _validate_non_empty_query,
+)
+from backend.app.schemas.verification import (
+    AbstentionReason,
+    StopReason,
+    VerificationResult,
 )
 
 
@@ -143,20 +148,8 @@ class MinimalBudgetState(BaseModel):
         return max(0, self.max_llm_calls - self.llm_calls_used)
 
 
-class PreliminaryVerificationResult(BaseModel):
-    """Phase 12 before/after evidence comparison summary (upgraded in Phase 13)."""
-
-    improved: bool
-    improvement_score: float
-    previous_coverage: float = Field(ge=0.0, le=1.0)
-    new_coverage: float = Field(ge=0.0, le=1.0)
-    previous_relevance: float = Field(ge=0.0, le=1.0)
-    new_relevance: float = Field(ge=0.0, le=1.0)
-    new_supporting_chunk_ids: list[str] = Field(default_factory=list)
-    removed_chunk_ids: list[str] = Field(default_factory=list)
-    decision: Literal["accept", "reject", "continue"]
-    explanation: str
-    is_preliminary: bool = True
+# Backward-compatible alias for Phase 12 callers/imports (upgraded to VerificationResult).
+PreliminaryVerificationResult = VerificationResult
 
 
 class RepairAttemptRecord(BaseModel):
@@ -166,7 +159,7 @@ class RepairAttemptRecord(BaseModel):
     diagnosis: FailureDiagnosis
     repair_plan: RepairPlan
     execution_result: RepairExecutionResult
-    verification_result: PreliminaryVerificationResult
+    verification_result: VerificationResult
     accepted: bool
     duration_ms: float = Field(ge=0.0)
 
@@ -182,12 +175,13 @@ class WorkflowState(BaseModel):
     inspection_history: list[EvidenceInspectionResult] = Field(default_factory=list)
     diagnosis_history: list[FailureDiagnosis] = Field(default_factory=list)
     repair_attempts: list[RepairAttemptRecord] = Field(default_factory=list)
-    verification_history: list[PreliminaryVerificationResult] = Field(default_factory=list)
+    verification_history: list[VerificationResult] = Field(default_factory=list)
     accepted_chunk_ids: list[str] = Field(default_factory=list)
     current_iteration: int = Field(default=0, ge=0)
     maximum_iterations: int = Field(ge=1)
     workflow_status: WorkflowStatus = WorkflowStatus.STARTED
     budget_state: MinimalBudgetState
+    stop_reason: StopReason | None = None
 
     # Runtime retrieval context shared cleanly with RepairPlanner & RepairExecutor
     document_collection: str | None = None
@@ -307,10 +301,11 @@ class AgenticAnswerResponse(BaseModel):
     inspection_result: EvidenceInspectionResult | None = None
     diagnosis: FailureDiagnosis | None = None
     repair_attempts: list[RepairAttemptRecord] = Field(default_factory=list)
-    verification_results: list[PreliminaryVerificationResult] = Field(default_factory=list)
+    verification_results: list[VerificationResult] = Field(default_factory=list)
     workflow_status: WorkflowStatus
     budget_summary: dict[str, Any] = Field(default_factory=dict)
-    abstention_reason: str | None = None
+    stop_reason: StopReason | None = None
+    abstention_reason: AbstentionReason | None = None
     generation_model: str | None = None
     fallback_used: bool = False
     error_message: str | None = None
@@ -327,7 +322,7 @@ class WorkflowSummary(BaseModel):
     started_at: datetime
     ended_at: datetime | None = None
     repair_attempt_count: int = Field(default=0, ge=0)
-    abstention_reason: str | None = None
+    abstention_reason: AbstentionReason | None = None
     error_message: str | None = None
 
 
@@ -361,7 +356,7 @@ class WorkflowDetailResponse(BaseModel):
     citations: list[dict[str, Any]] = Field(default_factory=list)
     final_source_chunk_ids: list[str] = Field(default_factory=list)
     budget_summary: dict[str, Any] = Field(default_factory=dict)
-    abstention_reason: str | None = None
+    abstention_reason: AbstentionReason | None = None
     error_message: str | None = None
 
 

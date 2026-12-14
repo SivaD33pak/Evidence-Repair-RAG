@@ -80,9 +80,17 @@ from backend.app.schemas.retrieval import (
     VectorSearchRequest,
     VectorSearchResponse,
 )
+from backend.app.schemas.verification import (
+    AbstentionReason,
+    StopReason,
+    VerificationDecision,
+    VerificationOutcome,
+    VerificationResult,
+)
 
 __all__ = [
     "ALLOWED_WORKFLOW_TRANSITIONS",
+    "AbstentionReason",
     "AgenticAnswerRequest",
     "AgenticAnswerResponse",
     "Answerability",
@@ -133,8 +141,12 @@ __all__ = [
     "SearchRequest",
     "SearchResponse",
     "SourceCitation",
+    "StopReason",
     "VectorSearchRequest",
     "VectorSearchResponse",
+    "VerificationDecision",
+    "VerificationOutcome",
+    "VerificationResult",
     "WorkflowDetailResponse",
     "WorkflowListResponse",
     "WorkflowState",

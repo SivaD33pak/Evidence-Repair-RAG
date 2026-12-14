@@ -661,6 +661,10 @@ def test_agentic_answer_repair_path_and_trace_serialization(
     assert trace_resp.status_code == 200
     trace = trace_resp.json()
     assert len(trace["repair_attempts"]) == 1
+    assert body["stop_reason"] == "evidence_sufficient"
+    assert body["verification_results"][0]["is_preliminary"] is False
+    assert body["verification_results"][0]["outcome"] == "improvement"
+    assert "coverage" in body["verification_results"][0]["dimension_breakdown"]
     step_names = [s["step_name"] for s in trace["steps"]]
     assert "diagnose_failure" in step_names
     assert "plan_repair" in step_names

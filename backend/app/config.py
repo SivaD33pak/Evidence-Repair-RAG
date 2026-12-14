@@ -160,6 +160,10 @@ class Settings(BaseSettings):
     max_llm_calls: int = 6
     agentic_cross_strategy_probes: bool = True
 
+    # Phase 13: Evidence verification & stopping rules (starting defaults; tune on validation data)
+    max_consecutive_no_improvement: int = 2
+    verification_min_improvement_delta: float = 0.02
+
     # Optional project-local model cache paths (keeps downloads off C: drive)
     hf_home: str | None = None
     sentence_transformers_home: str | None = None
@@ -236,6 +240,13 @@ class Settings(BaseSettings):
             raise ValueError("MAX_REPAIR_ATTEMPTS must be >= 1.")
         if self.max_llm_calls < 1:
             raise ValueError("MAX_LLM_CALLS must be >= 1.")
+        if self.max_consecutive_no_improvement < 1:
+            raise ValueError("MAX_CONSECUTIVE_NO_IMPROVEMENT must be >= 1.")
+        if not 0.0 <= self.verification_min_improvement_delta <= 1.0:
+            raise ValueError(
+                "VERIFICATION_MIN_IMPROVEMENT_DELTA must be between 0.0 and 1.0, "
+                f"got {self.verification_min_improvement_delta}."
+            )
         return self
 
     def apply_cache_environment(self) -> None:
