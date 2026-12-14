@@ -12,7 +12,7 @@ import inspect
 import logging
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
@@ -26,10 +26,14 @@ from backend.app.schemas.agentic import (
     WorkflowStatus,
 )
 from backend.app.schemas.budget import BudgetState, UsageRecord
-from backend.app.schemas.diagnosis import RepairActionType
+from backend.app.schemas.diagnosis import (
+    FailureCategory,
+    FailureDiagnosis,
+    RepairActionType,
+)
 from backend.app.schemas.evidence import EvidenceInspectionResult, InspectionMode
 from backend.app.schemas.generation import GenerationResponse, SourceCitation
-from backend.app.schemas.repair import RepairExecutionResult
+from backend.app.schemas.repair import RepairExecutionResult, RepairPlan
 from backend.app.schemas.retrieval import RetrievalResult
 from backend.app.schemas.verification import (
     AbstentionReason,
@@ -63,6 +67,53 @@ VerifierFn = Callable[
     ],
     VerificationResult,
 ]
+
+AblationMode = Literal[
+    "none",
+    "no_inspector",
+    "no_diagnoser",
+    "no_planner",
+    "no_verifier",
+    "no_budget",
+]
+
+_ABLATION_BLIND_ACTIONS: tuple[RepairActionType, ...] = (
+    RepairActionType.BROADER_RETRIEVAL,
+    RepairActionType.CANDIDATE_POOL_EXPANSION,
+    RepairActionType.STRATEGY_SWITCH,
+)
+
+
+def _blind_passthrough_verifier(
+    query: str,
+    previous_evidence: list[RetrievalResult],
+    repaired_evidence: list[RetrievalResult],
+    previous_inspection: EvidenceInspectionResult,
+    repaired_inspection: EvidenceInspectionResult,
+) -> VerificationResult:
+    """Blind pass-through verifier for Phase 15 Ablation 4 (Evidence Verifier removed)."""
+    _ = query
+    prev_ids = {c.chunk_id for c in previous_evidence}
+    new_ids = {c.chunk_id for c in repaired_evidence}
+    return VerificationResult(
+        improved=True,
+        improvement_score=0.0,
+        previous_coverage=previous_inspection.coverage_score,
+        new_coverage=repaired_inspection.coverage_score,
+        previous_relevance=previous_inspection.relevance_score,
+        new_relevance=repaired_inspection.relevance_score,
+        new_supporting_chunk_ids=[
+            c.chunk_id for c in repaired_evidence if c.chunk_id not in prev_ids
+        ],
+        removed_chunk_ids=[c.chunk_id for c in previous_evidence if c.chunk_id not in new_ids],
+        outcome="improvement",
+        decision="accept" if repaired_inspection.is_sufficient else "continue",
+        explanation=(
+            "Evidence Verifier disabled (ablation_no_verifier); "
+            "accepting repaired evidence without 7-dimension regression checks."
+        ),
+        dimension_breakdown={"ablation": "no_verifier"},
+    )
 
 
 def _select_abstention_reason(
@@ -125,9 +176,7 @@ def _build_abstention_answer(
         )
 
     if supporting_chunks:
-        refs = "; ".join(
-            f"[{c.chunk_id}] ({c.document_name})" for c in supporting_chunks[:3]
-        )
+        refs = "; ".join(f"[{c.chunk_id}] ({c.document_name})" for c in supporting_chunks[:3])
         return f"{base} Partial supporting passage(s) found: {refs}."
     return base
 
@@ -149,6 +198,7 @@ class AgenticOrchestrator:
         evidence_verifier: EvidenceVerifier | None = None,
         verifier: VerifierFn | None = None,
         budget_controller: BudgetController | None = None,
+        ablation_mode: AblationMode = "none",
     ) -> None:
         self.retrieval_service = retrieval_service
         self.generation_service = generation_service
@@ -158,13 +208,27 @@ class AgenticOrchestrator:
         self.repair_executor = repair_executor
         self.db = db
         self.settings = get_settings() if settings is None else settings
+        self.ablation_mode: AblationMode = ablation_mode
         self.logger_service = WorkflowLogger(db)
-        self.budget_controller = budget_controller or BudgetController(settings=self.settings)
+        if budget_controller is not None:
+            self.budget_controller = budget_controller
+        else:
+            self.budget_controller = BudgetController(
+                settings=self.settings,
+                enabled=(ablation_mode != "no_budget"),
+            )
+        if ablation_mode == "no_budget" and self.repair_planner._budget_controller.enabled:
+            self.repair_planner._budget_controller = self.budget_controller
         self.evidence_verifier = evidence_verifier or EvidenceVerifier(
             settings=self.settings,
             evidence_inspector=self.evidence_inspector,
         )
-        self._verifier: VerifierFn = verifier or self.evidence_verifier.verify_repair
+        if verifier is not None:
+            self._verifier: VerifierFn = verifier
+        elif ablation_mode == "no_verifier":
+            self._verifier = _blind_passthrough_verifier
+        else:
+            self._verifier = self.evidence_verifier.verify_repair
 
     @staticmethod
     def _elapsed_seconds(workflow_started: float) -> float:
@@ -277,6 +341,7 @@ class AgenticOrchestrator:
             "max_context_tokens": self.settings.max_context_tokens,
             "max_generation_tokens": self.settings.max_generation_tokens,
             "max_consecutive_no_improvement": self.settings.max_consecutive_no_improvement,
+            "ablation_mode": self.ablation_mode,
         }
 
         step_counter = [0]
@@ -362,34 +427,48 @@ class AgenticOrchestrator:
                 started_perf=active_step_t0,
             )
 
-            # Step 3: Initial Evidence Inspection
+            # Step 3: Initial Evidence Inspection (or Ablation 1 bypass)
             active_step_name = "inspect_evidence"
             active_step_t0 = time.perf_counter()
             state.transition_to(WorkflowStatus.INSPECTING)
-            eff_insp_mode, insp_downgraded = self._safe_inspection_mode(
-                request.inspection_mode,
-                budget_state,
-                action_name="inspect_evidence_llm",
-                elapsed_seconds=self._elapsed_seconds(workflow_started),
-            )
-            initial_inspection = self.evidence_inspector.inspect_evidence(
-                query=state.original_query,
-                retrieved_chunks=state.current_results,
-                mode=eff_insp_mode,
-            )
-            insp_llm_used = (
-                1 if (eff_insp_mode in ("llm", "combined") and state.current_results) else 0
-            )
-            self.budget_controller.record_usage(
-                "inspect_evidence",
-                UsageRecord(
-                    inspection_calls=1,
-                    llm_calls=insp_llm_used,
-                    input_tokens=initial_inspection.input_tokens if insp_llm_used else None,
-                    output_tokens=initial_inspection.output_tokens if insp_llm_used else None,
-                ),
-                budget_state,
-            )
+            if self.ablation_mode == "no_inspector":
+                eff_insp_mode: InspectionMode = "heuristic"
+                insp_downgraded = False
+                initial_inspection = EvidenceInspectionResult(
+                    is_sufficient=False,
+                    relevance_score=0.0,
+                    coverage_score=0.0,
+                    completeness_score=0.0,
+                    missing_aspects=[],
+                    supporting_chunk_ids=[c.chunk_id for c in state.current_results],
+                    explanation="Evidence Inspector disabled (ablation_no_inspector).",
+                    inspection_method="heuristic",
+                )
+            else:
+                eff_insp_mode, insp_downgraded = self._safe_inspection_mode(
+                    request.inspection_mode,
+                    budget_state,
+                    action_name="inspect_evidence_llm",
+                    elapsed_seconds=self._elapsed_seconds(workflow_started),
+                )
+                initial_inspection = self.evidence_inspector.inspect_evidence(
+                    query=state.original_query,
+                    retrieved_chunks=state.current_results,
+                    mode=eff_insp_mode,
+                )
+                insp_llm_used = (
+                    1 if (eff_insp_mode in ("llm", "combined") and state.current_results) else 0
+                )
+                self.budget_controller.record_usage(
+                    "inspect_evidence",
+                    UsageRecord(
+                        inspection_calls=1,
+                        llm_calls=insp_llm_used,
+                        input_tokens=(initial_inspection.input_tokens if insp_llm_used else None),
+                        output_tokens=(initial_inspection.output_tokens if insp_llm_used else None),
+                    ),
+                    budget_state,
+                )
 
             state.inspection_history.append(initial_inspection)
             state.accepted_chunk_ids = list(initial_inspection.supporting_chunk_ids)
@@ -397,7 +476,9 @@ class AgenticOrchestrator:
                 workflow_id=workflow_id,
                 step_counter=step_counter,
                 step_name="inspect_evidence",
-                status="completed",
+                status=(
+                    "skipped_ablation" if self.ablation_mode == "no_inspector" else "completed"
+                ),
                 input_payload={
                     "chunk_ids": [c.chunk_id for c in state.current_results],
                     "mode": eff_insp_mode,
@@ -424,201 +505,344 @@ class AgenticOrchestrator:
                 needs_diagnosis = True
                 consecutive_no_improvement = 0
                 while True:
-                    # Step 4: Failure Diagnosis
+                    # Step 4: Failure Diagnosis (or Ablation 2 bypass)
                     if needs_diagnosis:
                         active_step_name = "diagnose_failure"
                         active_step_t0 = time.perf_counter()
                         state.transition_to(WorkflowStatus.DIAGNOSING)
 
-                        diag_context: dict[str, Any] | None = None
-                        if self.settings.agentic_cross_strategy_probes:
-                            probe_decision = self.budget_controller.can_execute(
-                                "diagnostic_probes",
-                                budget_state,
-                                elapsed_seconds=self._elapsed_seconds(workflow_started),
+                        if self.ablation_mode == "no_diagnoser":
+                            diag_mode = "rule_based"
+                            diagnosis = FailureDiagnosis(
+                                primary_failure=FailureCategory.POTENTIALLY_UNAVAILABLE,
+                                secondary_failures=[],
+                                explanation=(
+                                    "Failure Diagnoser disabled (ablation_no_diagnoser); "
+                                    "using unguided generic repair trigger."
+                                ),
+                                recommended_actions=list(_ABLATION_BLIND_ACTIONS),
+                                diagnostic_signals={"ablation": "no_diagnoser"},
+                                diagnosis_method="rule_based",
                             )
-                            if probe_decision.allowed:
-                                diag_context, probe_calls = collect_read_only_diagnostic_context(
-                                    query=state.original_query,
-                                    strategy=state.current_strategy,
-                                    resolved_top_k=state.top_k,
-                                    retrieved_chunks=state.current_results,
-                                    original_chunk_ids=[c.chunk_id for c in state.current_results],
-                                    retrieval_service=self.retrieval_service,
-                                    db=self.db,
-                                    settings=self.settings,
-                                    dense_weight=state.dense_weight,
-                                    bm25_weight=state.bm25_weight,
-                                    rrf_constant=state.rrf_constant,
-                                )
-                                probe_candidates = int(
-                                    (diag_context or {}).get("probe_candidate_count", 0)
-                                )
-                                self.budget_controller.record_usage(
+                            state.diagnosis_history.append(diagnosis)
+                            self._record_step(
+                                workflow_id=workflow_id,
+                                step_counter=step_counter,
+                                step_name="diagnose_failure",
+                                status="skipped_ablation",
+                                input_payload={"mode": "ablation_disabled"},
+                                output_payload={
+                                    "primary_failure": diagnosis.primary_failure.value,
+                                    "recommended_actions": [
+                                        a.value for a in diagnosis.recommended_actions
+                                    ],
+                                    "diagnosis_method": diagnosis.diagnosis_method,
+                                },
+                                started_perf=active_step_t0,
+                            )
+                            needs_diagnosis = False
+                        else:
+                            diag_context: dict[str, Any] | None = None
+                            if self.settings.agentic_cross_strategy_probes:
+                                probe_decision = self.budget_controller.can_execute(
                                     "diagnostic_probes",
+                                    budget_state,
+                                    elapsed_seconds=self._elapsed_seconds(workflow_started),
+                                )
+                                if probe_decision.allowed:
+                                    diag_context, probe_calls = (
+                                        collect_read_only_diagnostic_context(
+                                            query=state.original_query,
+                                            strategy=state.current_strategy,
+                                            resolved_top_k=state.top_k,
+                                            retrieved_chunks=state.current_results,
+                                            original_chunk_ids=[
+                                                c.chunk_id for c in state.current_results
+                                            ],
+                                            retrieval_service=self.retrieval_service,
+                                            db=self.db,
+                                            settings=self.settings,
+                                            dense_weight=state.dense_weight,
+                                            bm25_weight=state.bm25_weight,
+                                            rrf_constant=state.rrf_constant,
+                                        )
+                                    )
+                                    probe_candidates = int(
+                                        (diag_context or {}).get("probe_candidate_count", 0)
+                                    )
+                                    self.budget_controller.record_usage(
+                                        "diagnostic_probes",
+                                        UsageRecord(
+                                            retrieval_calls=probe_calls,
+                                            retrieved_candidate_count=probe_candidates,
+                                        ),
+                                        budget_state,
+                                    )
+                                else:
+                                    diag_context = {
+                                        "cross_strategy_probed": False,
+                                        "probe_skipped_reason": probe_decision.reason,
+                                    }
+
+                            diag_mode = (
+                                request.diagnosis_mode or self.failure_diagnoser.diagnosis_mode
+                            )
+                            if diag_mode in ("llm_assisted", "combined"):
+                                diag_llm_decision = self.budget_controller.can_execute(
+                                    "diagnose_failure_llm",
+                                    budget_state,
+                                    elapsed_seconds=self._elapsed_seconds(workflow_started),
+                                )
+                                if not diag_llm_decision.allowed:
+                                    diag_mode = "rule_based"
+
+                            diagnosis = self.failure_diagnoser.diagnose_failure(
+                                query=state.original_query,
+                                retrieved_chunks=state.current_results,
+                                inspection_result=latest_inspection,
+                                diagnostic_context=diag_context,
+                                mode=diag_mode,
+                                policy=request.diagnosis_policy,
+                            )
+                            stage_b = (diagnosis.diagnostic_signals or {}).get(
+                                "stage_b_llm_diagnosis", {}
+                            )
+                            if isinstance(stage_b, dict) and stage_b.get("attempted"):
+                                self.budget_controller.record_usage(
+                                    "diagnose_failure",
                                     UsageRecord(
-                                        retrieval_calls=probe_calls,
-                                        retrieved_candidate_count=probe_candidates,
+                                        llm_calls=1,
+                                        input_tokens=stage_b.get("input_tokens"),
+                                        output_tokens=stage_b.get("output_tokens"),
                                     ),
                                     budget_state,
                                 )
-                            else:
-                                diag_context = {
-                                    "cross_strategy_probed": False,
-                                    "probe_skipped_reason": probe_decision.reason,
-                                }
 
-                        diag_mode = (
-                            request.diagnosis_mode or self.failure_diagnoser.diagnosis_mode
+                            state.diagnosis_history.append(diagnosis)
+                            self._record_step(
+                                workflow_id=workflow_id,
+                                step_counter=step_counter,
+                                step_name="diagnose_failure",
+                                status="completed",
+                                input_payload={"mode": diag_mode},
+                                output_payload={
+                                    "primary_failure": diagnosis.primary_failure.value,
+                                    "recommended_actions": [
+                                        a.value for a in diagnosis.recommended_actions
+                                    ],
+                                    "diagnosis_method": diagnosis.diagnosis_method,
+                                },
+                                started_perf=active_step_t0,
+                            )
+                            needs_diagnosis = False
+
+                    current_diagnosis = state.diagnosis_history[-1]
+
+                    # Step 5: Repair Planning (or Ablation 3 diagnosis-blind fallback)
+                    active_step_name = "plan_repair"
+                    active_step_t0 = time.perf_counter()
+                    state.transition_to(WorkflowStatus.PLANNING)
+                    if self.ablation_mode == "no_planner":
+                        if self.budget_controller.enabled and budget_state.remaining_attempts <= 0:
+                            self._record_step(
+                                workflow_id=workflow_id,
+                                step_counter=step_counter,
+                                step_name="plan_repair",
+                                status="skipped",
+                                input_payload={"mode": "ablation_disabled"},
+                                output_payload={"reason": "No repair attempts remaining."},
+                                started_perf=active_step_t0,
+                            )
+                            stop_reason = "max_repair_attempts_reached"
+                            break
+
+                        attempted_actions_set = {
+                            a.repair_plan.selected_action for a in state.repair_attempts
+                        }
+                        blind_action = next(
+                            (
+                                act
+                                for act in _ABLATION_BLIND_ACTIONS
+                                if act not in attempted_actions_set
+                            ),
+                            None,
                         )
-                        if diag_mode in ("llm_assisted", "combined"):
-                            diag_llm_decision = self.budget_controller.can_execute(
-                                "diagnose_failure_llm",
+                        if blind_action is None:
+                            self._record_step(
+                                workflow_id=workflow_id,
+                                step_counter=step_counter,
+                                step_name="plan_repair",
+                                status="skipped",
+                                input_payload={"mode": "ablation_disabled"},
+                                output_payload={"reason": "Generic fallback actions exhausted."},
+                                started_perf=active_step_t0,
+                            )
+                            stop_reason = "no_valid_action"
+                            break
+
+                        if blind_action == RepairActionType.BROADER_RETRIEVAL:
+                            blind_params: dict[str, Any] = {
+                                "expanded_top_k": min(
+                                    max(
+                                        state.top_k * self.settings.repair_expanded_k_multiplier,
+                                        self.settings.repair_broader_top_k,
+                                    ),
+                                    self.settings.repair_max_expanded_top_k,
+                                ),
+                                "target_strategy": (
+                                    "rrf"
+                                    if state.current_strategy in ("vector", "bm25")
+                                    else state.current_strategy
+                                ),
+                            }
+                        elif blind_action == RepairActionType.CANDIDATE_POOL_EXPANSION:
+                            blind_params = {
+                                "original_top_k": state.top_k,
+                                "expanded_top_k": min(
+                                    max(
+                                        state.top_k + 1,
+                                        state.top_k * self.settings.repair_expanded_k_multiplier,
+                                    ),
+                                    self.settings.repair_max_expanded_top_k,
+                                ),
+                                "strategy": state.current_strategy,
+                            }
+                        else:
+                            blind_params = {
+                                "previous_strategy": state.current_strategy,
+                                "target_strategy": (
+                                    "rrf" if state.current_strategy != "rrf" else "hybrid"
+                                ),
+                                "top_k": state.top_k,
+                            }
+
+                        repair_plan = RepairPlan(
+                            selected_action=blind_action,
+                            action_parameters=blind_params,
+                            reason=(
+                                "Repair Planner disabled (ablation_no_planner); "
+                                f"executing blind fallback '{blind_action.value}'."
+                            ),
+                            expected_improvement="Generic unguided retrieval expansion.",
+                            estimated_cost=self.budget_controller.estimate_action_cost(
+                                blind_action.value,
+                                action_parameters=blind_params,
+                                use_rerank=state.reranked,
+                            ),
+                            planner_method="rule_based",
+                        )
+                        self._record_step(
+                            workflow_id=workflow_id,
+                            step_counter=step_counter,
+                            step_name="plan_repair",
+                            status="skipped_ablation",
+                            input_payload={"mode": "ablation_disabled"},
+                            output_payload={
+                                "selected_action": repair_plan.selected_action.value,
+                                "action_parameters": repair_plan.action_parameters,
+                                "estimated_cost": repair_plan.estimated_cost,
+                            },
+                            started_perf=active_step_t0,
+                        )
+                    else:
+                        plan_mode = request.planner_mode or self.repair_planner.planner_mode
+                        if plan_mode in ("llm_assisted", "combined"):
+                            plan_llm_decision = self.budget_controller.can_execute(
+                                "plan_repair_llm",
                                 budget_state,
                                 elapsed_seconds=self._elapsed_seconds(workflow_started),
                             )
-                            if not diag_llm_decision.allowed:
-                                diag_mode = "rule_based"
+                            if not plan_llm_decision.allowed:
+                                plan_mode = "rule_based"
 
-                        diagnosis = self.failure_diagnoser.diagnose_failure(
-                            query=state.original_query,
-                            retrieved_chunks=state.current_results,
-                            inspection_result=latest_inspection,
-                            diagnostic_context=diag_context,
-                            mode=diag_mode,
-                            policy=request.diagnosis_policy,
+                        try:
+                            repair_plan = self.repair_planner.plan_repair(
+                                query=state.original_query,
+                                diagnosis=current_diagnosis,
+                                inspection_result=latest_inspection,
+                                workflow_state=state,
+                                mode=plan_mode,
+                            )
+                        except NoRepairActionAvailableError as exc:
+                            self._record_step(
+                                workflow_id=workflow_id,
+                                step_counter=step_counter,
+                                step_name="plan_repair",
+                                status="skipped",
+                                input_payload={
+                                    "primary_failure": current_diagnosis.primary_failure.value
+                                },
+                                output_payload={"reason": str(exc)},
+                                started_perf=active_step_t0,
+                            )
+                            if getattr(exc, "blocked_by_budget", False):
+                                stop_reason = "budget_exhausted"
+                            elif (
+                                self.budget_controller.enabled
+                                and budget_state.remaining_attempts <= 0
+                            ):
+                                stop_reason = "max_repair_attempts_reached"
+                            else:
+                                stop_reason = "no_valid_action"
+                            break
+
+                        plan_llm_attempted = (
+                            plan_mode in ("llm_assisted", "combined")
+                            and not repair_plan.fallback_used
+                        ) or (
+                            plan_mode in ("llm_assisted", "combined")
+                            and repair_plan.fallback_used
+                            and repair_plan.fallback_reason is not None
+                            and "No LLM calls remaining" not in repair_plan.fallback_reason
                         )
-                        stage_b = (diagnosis.diagnostic_signals or {}).get(
-                            "stage_b_llm_diagnosis", {}
-                        )
-                        if isinstance(stage_b, dict) and stage_b.get("attempted"):
+                        if plan_llm_attempted:
                             self.budget_controller.record_usage(
-                                "diagnose_failure",
+                                "plan_repair",
                                 UsageRecord(
                                     llm_calls=1,
-                                    input_tokens=stage_b.get("input_tokens"),
-                                    output_tokens=stage_b.get("output_tokens"),
+                                    input_tokens=repair_plan.input_tokens,
+                                    output_tokens=repair_plan.output_tokens,
                                 ),
                                 budget_state,
                             )
 
-                        state.diagnosis_history.append(diagnosis)
-                        self._record_step(
-                            workflow_id=workflow_id,
-                            step_counter=step_counter,
-                            step_name="diagnose_failure",
-                            status="completed",
-                            input_payload={"mode": diag_mode},
-                            output_payload={
-                                "primary_failure": diagnosis.primary_failure.value,
-                                "recommended_actions": [
-                                    a.value for a in diagnosis.recommended_actions
-                                ],
-                                "diagnosis_method": diagnosis.diagnosis_method,
-                            },
-                            started_perf=active_step_t0,
-                        )
-                        needs_diagnosis = False
-
-                    current_diagnosis = state.diagnosis_history[-1]
-
-                    # Step 5: Repair Planning
-                    active_step_name = "plan_repair"
-                    active_step_t0 = time.perf_counter()
-                    state.transition_to(WorkflowStatus.PLANNING)
-                    plan_mode = request.planner_mode or self.repair_planner.planner_mode
-                    if plan_mode in ("llm_assisted", "combined"):
-                        plan_llm_decision = self.budget_controller.can_execute(
-                            "plan_repair_llm",
-                            budget_state,
-                            elapsed_seconds=self._elapsed_seconds(workflow_started),
-                        )
-                        if not plan_llm_decision.allowed:
-                            plan_mode = "rule_based"
-
-                    try:
-                        repair_plan = self.repair_planner.plan_repair(
-                            query=state.original_query,
-                            diagnosis=current_diagnosis,
-                            inspection_result=latest_inspection,
-                            workflow_state=state,
-                            mode=plan_mode,
-                        )
-                    except NoRepairActionAvailableError as exc:
-                        self._record_step(
-                            workflow_id=workflow_id,
-                            step_counter=step_counter,
-                            step_name="plan_repair",
-                            status="skipped",
-                            input_payload={
-                                "primary_failure": current_diagnosis.primary_failure.value
-                            },
-                            output_payload={"reason": str(exc)},
-                            started_perf=active_step_t0,
-                        )
-                        if getattr(exc, "blocked_by_budget", False):
-                            stop_reason = "budget_exhausted"
-                        elif budget_state.remaining_attempts <= 0:
-                            stop_reason = "max_repair_attempts_reached"
-                        else:
+                        # Defense-in-depth duplicate action guard
+                        attempted_actions = {
+                            a.repair_plan.selected_action for a in state.repair_attempts
+                        }
+                        if repair_plan.selected_action in attempted_actions:
+                            self._record_step(
+                                workflow_id=workflow_id,
+                                step_counter=step_counter,
+                                step_name="plan_repair",
+                                status="skipped",
+                                input_payload={
+                                    "selected_action": repair_plan.selected_action.value
+                                },
+                                output_payload={
+                                    "reason": "Duplicate action blocked by orchestrator."
+                                },
+                                started_perf=active_step_t0,
+                            )
                             stop_reason = "no_valid_action"
-                        break
+                            break
 
-                    plan_llm_attempted = (
-                        plan_mode in ("llm_assisted", "combined")
-                        and not repair_plan.fallback_used
-                    ) or (
-                        plan_mode in ("llm_assisted", "combined")
-                        and repair_plan.fallback_used
-                        and repair_plan.fallback_reason is not None
-                        and "No LLM calls remaining" not in repair_plan.fallback_reason
-                    )
-                    if plan_llm_attempted:
-                        self.budget_controller.record_usage(
-                            "plan_repair",
-                            UsageRecord(
-                                llm_calls=1,
-                                input_tokens=repair_plan.input_tokens,
-                                output_tokens=repair_plan.output_tokens,
-                            ),
-                            budget_state,
-                        )
-
-                    # Defense-in-depth duplicate action guard
-                    attempted_actions = {
-                        a.repair_plan.selected_action for a in state.repair_attempts
-                    }
-                    if repair_plan.selected_action in attempted_actions:
                         self._record_step(
                             workflow_id=workflow_id,
                             step_counter=step_counter,
                             step_name="plan_repair",
-                            status="skipped",
+                            status="completed",
                             input_payload={
-                                "selected_action": repair_plan.selected_action.value
+                                "primary_failure": current_diagnosis.primary_failure.value,
+                                "planner_mode": plan_mode,
                             },
-                            output_payload={"reason": "Duplicate action blocked by orchestrator."},
+                            output_payload={
+                                "selected_action": repair_plan.selected_action.value,
+                                "action_parameters": repair_plan.action_parameters,
+                                "estimated_cost": repair_plan.estimated_cost,
+                            },
                             started_perf=active_step_t0,
                         )
-                        stop_reason = "no_valid_action"
-                        break
-
-                    self._record_step(
-                        workflow_id=workflow_id,
-                        step_counter=step_counter,
-                        step_name="plan_repair",
-                        status="completed",
-                        input_payload={
-                            "primary_failure": current_diagnosis.primary_failure.value,
-                            "planner_mode": plan_mode,
-                        },
-                        output_payload={
-                            "selected_action": repair_plan.selected_action.value,
-                            "action_parameters": repair_plan.action_parameters,
-                            "estimated_cost": repair_plan.estimated_cost,
-                        },
-                        started_perf=active_step_t0,
-                    )
 
                     # Step 6: Comprehensive BudgetController Validation
                     active_step_name = "budget_check"
@@ -627,7 +851,8 @@ class AgenticOrchestrator:
 
                     # Enforce LLM cap on query_decomposition by falling back to deterministic split
                     if (
-                        repair_plan.selected_action == RepairActionType.QUERY_DECOMPOSITION
+                        self.budget_controller.enabled
+                        and repair_plan.selected_action == RepairActionType.QUERY_DECOMPOSITION
                         and budget_state.remaining_llm_calls <= 0
                     ):
                         check_params["use_llm"] = False
@@ -757,7 +982,18 @@ class AgenticOrchestrator:
                     active_step_t0 = time.perf_counter()
                     state.transition_to(WorkflowStatus.VERIFYING)
 
-                    if exec_result.success and exec_result.retrieved_chunks:
+                    if self.ablation_mode == "no_inspector":
+                        repaired_inspection = EvidenceInspectionResult(
+                            is_sufficient=False,
+                            relevance_score=0.0,
+                            coverage_score=0.0,
+                            completeness_score=0.0,
+                            missing_aspects=[],
+                            supporting_chunk_ids=[c.chunk_id for c in exec_result.retrieved_chunks],
+                            explanation="Evidence Inspector disabled (ablation_no_inspector).",
+                            inspection_method="heuristic",
+                        )
+                    elif exec_result.success and exec_result.retrieved_chunks:
                         ver_mode, _ = self._safe_inspection_mode(
                             request.inspection_mode,
                             budget_state,
@@ -832,22 +1068,18 @@ class AgenticOrchestrator:
                     if verification.decision == "accept":
                         state.current_results = list(exec_result.retrieved_chunks)
                         state.inspection_history.append(repaired_inspection)
-                        state.accepted_chunk_ids = list(
-                            repaired_inspection.supporting_chunk_ids
-                        )
+                        state.accepted_chunk_ids = list(repaired_inspection.supporting_chunk_ids)
                         latest_inspection = repaired_inspection
                         consecutive_no_improvement = 0
                         stop_reason = "evidence_sufficient"
                     elif verification.decision == "continue":
                         state.current_results = list(exec_result.retrieved_chunks)
                         state.inspection_history.append(repaired_inspection)
-                        state.accepted_chunk_ids = list(
-                            repaired_inspection.supporting_chunk_ids
-                        )
+                        state.accepted_chunk_ids = list(repaired_inspection.supporting_chunk_ids)
                         latest_inspection = repaired_inspection
                         consecutive_no_improvement = 0
                         needs_diagnosis = True
-                        if budget_state.remaining_attempts <= 0:
+                        if self.budget_controller.enabled and budget_state.remaining_attempts <= 0:
                             stop_reason = "max_repair_attempts_reached"
                     else:
                         # Reject degraded/unchanged repair without losing previous valid evidence.
@@ -858,7 +1090,9 @@ class AgenticOrchestrator:
                             >= self.settings.max_consecutive_no_improvement
                         ):
                             stop_reason = "consecutive_no_improvement"
-                        elif budget_state.remaining_attempts <= 0:
+                        elif (
+                            self.budget_controller.enabled and budget_state.remaining_attempts <= 0
+                        ):
                             stop_reason = "max_repair_attempts_reached"
 
                     self._record_step(
@@ -891,7 +1125,10 @@ class AgenticOrchestrator:
             active_step_t0 = time.perf_counter()
             state.transition_to(WorkflowStatus.GENERATING)
 
-            if latest_inspection.is_sufficient and state.current_results:
+            can_generate = (
+                latest_inspection.is_sufficient or self.ablation_mode == "no_inspector"
+            ) and bool(state.current_results)
+            if can_generate:
                 gen_decision = self.budget_controller.can_execute(
                     "generate_answer_llm",
                     budget_state,
@@ -909,8 +1146,7 @@ class AgenticOrchestrator:
                 }
                 gen_sig = inspect.signature(self.generation_service.generate_from_evidence)
                 if "max_generation_tokens" in gen_sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in gen_sig.parameters.values()
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_sig.parameters.values()
                 ):
                     gen_kwargs["max_generation_tokens"] = remaining_gen_tokens
                 gen_resp: GenerationResponse = self.generation_service.generate_from_evidence(

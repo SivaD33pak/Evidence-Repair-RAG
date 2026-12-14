@@ -54,6 +54,7 @@ _COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("failure_category", "VARCHAR(64) NOT NULL DEFAULT 'none'"),
         ("question_type", "VARCHAR(32)"),
         ("document_collection_id", "VARCHAR(64)"),
+        ("benchmark_category", "VARCHAR(64)"),
     ],
     "experiments": [
         ("rrf_constant", "INTEGER"),

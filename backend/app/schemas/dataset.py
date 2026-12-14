@@ -23,6 +23,16 @@ QuestionType = Literal[
     "context_dependent",
     "unanswerable",
 ]
+BenchmarkCategory = Literal[
+    "direct_factual",
+    "semantic_paraphrase",
+    "keyword_mismatch",
+    "multi_part",
+    "surrounding_context",
+    "multi_chunk_distributed",
+    "unanswerable",
+    "difficult_retrieval",
+]
 
 
 def _validate_non_empty_text(value: str, field_name: str) -> str:
@@ -74,6 +84,7 @@ class QuestionCreate(BaseModel):
     failure_category: FailureCategory = "none"
     question_type: QuestionType | None = None
     document_collection_id: str | None = None
+    benchmark_category: BenchmarkCategory | None = None
 
     @field_validator("question_text")
     @classmethod
@@ -108,6 +119,7 @@ class QuestionUpdate(BaseModel):
     failure_category: FailureCategory | None = None
     question_type: QuestionType | None = None
     document_collection_id: str | None = None
+    benchmark_category: BenchmarkCategory | None = None
 
     @field_validator("question_text")
     @classmethod
@@ -146,6 +158,7 @@ class QuestionResponse(BaseModel):
     failure_category: FailureCategory = "none"
     question_type: QuestionType | None = None
     document_collection_id: str | None = None
+    benchmark_category: BenchmarkCategory | None = None
     created_at: datetime
 
 

@@ -68,6 +68,36 @@ def cached_get_experiment(base_url: str, experiment_id: str) -> dict[str, Any]:
     return get_api_client().get_experiment(experiment_id)
 
 
+@st.cache_data(ttl=15, show_spinner=False)
+def cached_list_workflows(base_url: str) -> dict[str, Any]:
+    """Cached wrapper around `GET /agentic/workflows`."""
+    return get_api_client().list_workflows()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def cached_get_workflow(base_url: str, workflow_id: str) -> dict[str, Any]:
+    """Cached wrapper around `GET /agentic/workflows/{workflow_id}`."""
+    return get_api_client().get_workflow(workflow_id)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def cached_get_workflow_trace(base_url: str, workflow_id: str) -> dict[str, Any]:
+    """Cached wrapper around `GET /agentic/workflows/{workflow_id}/trace`."""
+    return get_api_client().get_workflow_trace(workflow_id)
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def cached_list_agentic_experiments(base_url: str) -> dict[str, Any]:
+    """Cached wrapper around `GET /experiments/agentic`."""
+    return get_api_client().list_agentic_experiments()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def cached_get_agentic_experiment(base_url: str, experiment_id: str) -> dict[str, Any]:
+    """Cached wrapper around `GET /experiments/agentic/{experiment_id}`."""
+    return get_api_client().get_agentic_experiment(experiment_id)
+
+
 def current_backend_url() -> str:
     """Return resolved backend URL for cache keys."""
     return resolve_backend_url()

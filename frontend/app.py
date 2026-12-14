@@ -44,7 +44,7 @@ def _render_sidebar_health() -> None:
 
         st.divider()
         st.caption(
-            "Basic RAG & Evaluation Dashboard (Phases 0-7). "
+            "Evidence-Repair RAG Dashboard (Phases 0–15). "
             "Communicates with FastAPI exclusively via HTTP."
         )
 
@@ -59,29 +59,58 @@ def main() -> None:
 
     _render_sidebar_health()
 
-    pages = [
-        st.Page(
-            str(_PAGES_DIR / "documents.py"),
-            title="Documents",
-            icon=":material/description:",
-            default=True,
-        ),
-        st.Page(
-            str(_PAGES_DIR / "search.py"),
-            title="Search",
-            icon=":material/search:",
-        ),
-        st.Page(
-            str(_PAGES_DIR / "evaluation.py"),
-            title="Evaluation",
-            icon=":material/fact_check:",
-        ),
-        st.Page(
-            str(_PAGES_DIR / "experiments.py"),
-            title="Experiments",
-            icon=":material/analytics:",
-        ),
-    ]
+    pages = {
+        "Standard RAG (Phases 0–8)": [
+            st.Page(
+                str(_PAGES_DIR / "documents.py"),
+                title="Documents",
+                icon=":material/description:",
+                default=True,
+            ),
+            st.Page(
+                str(_PAGES_DIR / "search.py"),
+                title="Search",
+                icon=":material/search:",
+            ),
+            st.Page(
+                str(_PAGES_DIR / "evaluation.py"),
+                title="Evaluation",
+                icon=":material/fact_check:",
+            ),
+            st.Page(
+                str(_PAGES_DIR / "experiments.py"),
+                title="Experiments",
+                icon=":material/analytics:",
+            ),
+        ],
+        "Agentic Evidence-Repair (Phases 9–15)": [
+            st.Page(
+                str(_PAGES_DIR / "agentic_search.py"),
+                title="Agentic Search",
+                icon=":material/psychology:",
+            ),
+            st.Page(
+                str(_PAGES_DIR / "workflow_trace.py"),
+                title="Workflow Trace",
+                icon=":material/account_tree:",
+            ),
+            st.Page(
+                str(_PAGES_DIR / "agentic_experiments.py"),
+                title="Agentic Experiments",
+                icon=":material/science:",
+            ),
+            st.Page(
+                str(_PAGES_DIR / "ablation_analysis.py"),
+                title="Ablation Analysis",
+                icon=":material/layers_clear:",
+            ),
+            st.Page(
+                str(_PAGES_DIR / "budget_analysis.py"),
+                title="Budget Analysis",
+                icon=":material/speed:",
+            ),
+        ],
+    }
 
     navigation = st.navigation(pages)
     navigation.run()

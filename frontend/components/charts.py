@@ -191,3 +191,138 @@ def build_rank_vs_relevance_chart(
         )
         .properties(height=260)
     )
+
+
+def build_agentic_system_comparison_chart(
+    experiments: list[dict[str, Any]],
+) -> alt.Chart | None:
+    """Compare retrieval, answer-quality, and abstention metrics across Phase 15 runs."""
+    if not experiments:
+        return None
+
+    rows: list[dict[str, Any]] = []
+    metric_specs = [
+        ("avg_recall_at_k", "Recall@K", "aggregate_metrics"),
+        ("mrr", "MRR", "aggregate_metrics"),
+        ("evidence_coverage", "Evidence Coverage", "aggregate_metrics"),
+        ("answer_correctness", "Answer Correctness", "aggregate_metrics"),
+        ("faithfulness", "Faithfulness", "aggregate_metrics"),
+        ("appropriate_abstention", "Appropriate Abstention", "aggregate_metrics"),
+        ("failure_recovery_rate", "Failure Recovery", "reliability_metrics"),
+    ]
+    for exp in experiments:
+        label = f"{exp.get('system_type', '?')} ({str(exp.get('experiment_id', ''))[-6:]})"
+        for key, display_name, bucket in metric_specs:
+            val = (exp.get(bucket) or {}).get(key)
+            if val is not None:
+                rows.append(
+                    {
+                        "System": label,
+                        "Metric": display_name,
+                        "Score": float(val),
+                    }
+                )
+    if not rows:
+        return None
+
+    df = pd.DataFrame(rows)
+    return (
+        alt.Chart(df)
+        .mark_bar()
+        .encode(
+            x=alt.X("Metric:N", title="Metric", sort=[m[1] for m in metric_specs]),
+            y=alt.Y("Score:Q", title="Score", scale=alt.Scale(domain=[0.0, 1.0])),
+            xOffset="System:N",
+            color=alt.Color("System:N", title="System"),
+            tooltip=["System:N", "Metric:N", alt.Tooltip("Score:Q", format=".4f")],
+        )
+        .properties(height=360)
+    )
+
+
+def build_ablation_delta_chart(
+    full_exp: dict[str, Any] | None,
+    ablations: list[dict[str, Any]],
+) -> alt.Chart | None:
+    """Visualize metric deltas relative to Full Evidence-Repair RAG for Ablations 1-5."""
+    if full_exp is None or not ablations:
+        return None
+
+    full_agg = full_exp.get("aggregate_metrics") or {}
+    full_rel = full_exp.get("reliability_metrics") or {}
+    metric_specs = [
+        ("avg_recall_at_k", "Recall@K", "agg"),
+        ("evidence_coverage", "Coverage", "agg"),
+        ("answer_correctness", "Correctness", "agg"),
+        ("appropriate_abstention", "Abstention", "agg"),
+        ("failure_recovery_rate", "Recovery", "rel"),
+    ]
+    rows: list[dict[str, Any]] = []
+    for ab in ablations:
+        label = ab.get("ablation_component") or ab.get("system_type", "ablation")
+        ab_agg = ab.get("aggregate_metrics") or {}
+        ab_rel = ab.get("reliability_metrics") or {}
+        for key, display_name, source in metric_specs:
+            base_val = full_agg.get(key) if source == "agg" else full_rel.get(key)
+            ab_val = ab_agg.get(key) if source == "agg" else ab_rel.get(key)
+            if base_val is not None and ab_val is not None:
+                rows.append(
+                    {
+                        "Ablation": str(label),
+                        "Metric": display_name,
+                        "Delta vs Full": round(float(ab_val) - float(base_val), 4),
+                    }
+                )
+    if not rows:
+        return None
+
+    df = pd.DataFrame(rows)
+    return (
+        alt.Chart(df)
+        .mark_bar()
+        .encode(
+            x=alt.X("Ablation:N", title="Removed Component"),
+            y=alt.Y("Delta vs Full:Q", title="Delta vs Full Evidence-Repair RAG"),
+            xOffset="Metric:N",
+            color=alt.Color("Metric:N", title="Metric"),
+            tooltip=["Ablation:N", "Metric:N", alt.Tooltip("Delta vs Full:Q", format="+.4f")],
+        )
+        .properties(height=340)
+    )
+
+
+def build_budget_efficiency_chart(experiments: list[dict[str, Any]]) -> alt.Chart | None:
+    """Visualize average estimated internal cost and average latency across experiments."""
+    if not experiments:
+        return None
+    rows = []
+    for exp in experiments:
+        eff = exp.get("efficiency_metrics") or {}
+        short_id = str(exp.get("experiment_id", ""))[-6:]
+        rows.append(
+            {
+                "System": f"{exp.get('system_type', '?')} ({short_id})",
+                "Avg Internal Cost": float(eff.get("avg_estimated_internal_cost") or 0.0),
+                "Avg Latency (ms)": float(eff.get("avg_latency_ms") or 0.0),
+                "Avg LLM Calls": float(eff.get("avg_llm_calls") or 0.0),
+                "Avg Retrieval Calls": float(eff.get("avg_retrieval_calls") or 0.0),
+            }
+        )
+    df = pd.DataFrame(rows)
+    return (
+        alt.Chart(df)
+        .mark_bar()
+        .encode(
+            x=alt.X("System:N", title="System", sort=None),
+            y=alt.Y("Avg Internal Cost:Q", title="Avg Estimated Internal Cost Score"),
+            color=alt.Color("System:N", legend=None),
+            tooltip=[
+                "System:N",
+                alt.Tooltip("Avg Internal Cost:Q", format=".3f"),
+                alt.Tooltip("Avg Latency (ms):Q", format=".1f"),
+                alt.Tooltip("Avg LLM Calls:Q", format=".2f"),
+                alt.Tooltip("Avg Retrieval Calls:Q", format=".2f"),
+            ],
+        )
+        .properties(height=320)
+    )

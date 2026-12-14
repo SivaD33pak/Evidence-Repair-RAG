@@ -1,6 +1,6 @@
 # Evidence-Repair RAG
 
-> A modular, local-first **Retrieval-Augmented Generation (RAG) & Retrieval Evaluation Platform** (Phases 0–8), architected with clean retrieval and evaluation interfaces to support future agentic **Evidence-Repair RAG** modules (Phases 9–15).
+> A modular, local-first **Standard RAG (Mode A) & Agentic Evidence-Repair RAG (Mode B) Evaluation Platform** (Phases 0–15), built with FastAPI, Sentence-Transformers, ChromaDB, `rank-bm25`, Ollama, SQLite, and Streamlit.
 
 ---
 
@@ -14,7 +14,7 @@ It allows developers and researchers to:
 - Generate grounded answers with explicit chunk citations via local **Ollama** (or transparent **extractive fallback** when Ollama is offline).
 - Build labeled evaluation datasets, run reproducible retrieval experiments, inspect per-question retrieval traces, and compare configurations side by side in a 4-page Streamlit dashboard.
 
-> **Current Implementation Scope:** Phases 0–8 (including Foundation Updates 1–4) are implemented and verified. The agentic Evidence-Repair modules (Phases 9–15) are **planned future work** and are **not implemented yet**.
+> **Current Implementation Scope:** Phases 0–15 are implemented and verified end-to-end (Mode A Standard RAG + Mode B Agentic Evidence-Repair RAG, 7-dimension verification, budget control, and comparative evaluation + 9-page Streamlit dashboard).
 
 ---
 
@@ -36,10 +36,10 @@ All retrieval, generation, and evaluation logic lives in decoupled backend servi
 
 ```mermaid
 flowchart TB
-    UI["Streamlit Dashboard (4 Pages)<br/>Documents | Search | Evaluation | Experiments"]
-    UI -->|"HTTP JSON (RagApiClient)"| API["FastAPI Backend<br/>/documents | /retrieval | /generation | /datasets | /experiments"]
+    UI["Streamlit Dashboard (9 Pages)<br/>Standard RAG (4) | Agentic Search, Trace, Comparison, Ablation & Budget (5)"]
+    UI -->|"HTTP JSON (RagApiClient)"| API["FastAPI Backend<br/>/documents | /retrieval | /generation | /datasets | /experiments | /agentic | /repair"]
 
-    subgraph Services["Decoupled Core Services"]
+    subgraph ModeA["Mode A: Standard RAG & Baseline Eval"]
         Ingest["Ingestion & Chunking<br/>PyMuPDF + Sliding Window"]
         Ret["RetrievalService (BaseRetriever)<br/>Vector | BM25 | Weighted Hybrid | RRF"]
         Rerank["RerankingService<br/>Cross-Encoder"]
@@ -47,16 +47,31 @@ flowchart TB
         Eval["Dataset & EvaluationService<br/>P@K, R@K, MRR, Hit@K, Latency"]
     end
 
-    API --> Ingest
-    API --> Ret
-    API --> Gen
-    API --> Eval
+    subgraph ModeB["Mode B: Agentic Evidence-Repair RAG (Phases 9–15)"]
+        direction LR
+        Orch["AgenticOrchestrator<br/>11-Step State Machine"]
+        Insp["EvidenceInspector<br/>Sufficiency & Contradictions"]
+        Diag["FailureDiagnoser<br/>7-Category Taxonomy"]
+        Plan["RepairPlanner & Executor<br/>7+1 Targeted Actions"]
+        Ver["EvidenceVerifier<br/>7-Dimension Check & Abstention"]
+        Bud["BudgetController<br/>Limits & Internal Cost Score"]
+        AEval["AgenticEvaluationService<br/>Fixed vs Always-On vs Repair + Ablations 1–5"]
+    end
+
+    API --> ModeA
+    API --> ModeB
     Ret --> Rerank
-    Gen --> Ret
-    Eval --> Ret
+    Orch --> Ret
+    Orch --> Insp
+    Orch --> Diag
+    Orch --> Plan
+    Orch --> Ver
+    Orch --> Bud
+    Orch --> Gen
+    AEval --> Orch
 
     subgraph Storage["Local Persistence"]
-        SQLite[("SQLite (data/app.db)<br/>Docs, Chunks, Datasets, Experiments")]
+        SQLite[("SQLite (data/app.db)<br/>Docs, Chunks, Datasets, Workflows, Experiments")]
         Chroma[("ChromaDB (data/chroma)<br/>Persistent Dense Vectors")]
         BM25Mem["In-Memory BM25Okapi<br/>Hydrated from SQLite"]
         Disk["Local Disk<br/>uploads/, datasets/, experiments/"]
@@ -66,18 +81,10 @@ flowchart TB
     Ingest --> Chroma
     Ingest --> BM25Mem
     Ingest --> Disk
+    Orch --> SQLite
     Eval --> SQLite
-    Eval --> Disk
-
-    subgraph Future["Planned Future Extension (Phases 9–15 — Not Implemented Yet)"]
-        direction LR
-        Inspector["Evidence Inspector"] --> Diagnoser["Failure Diagnoser"]
-        Diagnoser --> Planner["Repair Planner & Executor"]
-        Planner --> Verifier["Evidence Verifier & Budget Controller"]
-    end
-
-    Ret -. "Clean Interface Hook" .-> Future
-    Eval -. "Extended Trace Placeholders" .-> Future
+    AEval --> SQLite
+    AEval --> Disk
 ```
 
 ---
@@ -93,11 +100,16 @@ flowchart TB
 - **Cross-Encoder Reranking:** Optional two-stage reranking (`cross-encoder/ms-marco-MiniLM-L-6-v2`) after any strategy, preserving `original_rank`, `original_score`, `reranker_score`, and source metadata.
 - **Grounded Generation & Honest Fallback:** Prompted local **Ollama** chat completion (`llama3.2`) returning structured `SourceCitation` items (`Source: <document_name>, page <page_number>, chunk <chunk_id>`). When Ollama is unreachable or times out, transparently returns an `extractive_fallback` (or `unavailable` if disabled) without fabricating LLM responses.
 - **Evaluation Framework:** Manage datasets and questions with `relevant_chunk_ids` validation plus `expected_answer`, `answerability` (`answerable`, `unanswerable`, `partially_answerable`), `failure_category`, `question_type`, and `document_collection_id`. Run reproducible experiments persisting exact configs and JSON traces (`data/experiments/`).
-- **4-Page Streamlit Dashboard:**
+- **9-Page Streamlit Dashboard:**
   1. **Documents** — Multi-file upload, document list, chunk inspector, and deletion.
   2. **Search** — Strategy selector (`vector`, `bm25`, `hybrid`, `rrf`), reranking toggle, score breakdown, and cited answer generation.
   3. **Evaluation** — Dataset CRUD, chunk-level labeling, experiment runner, and failed-retrieval inspection.
   4. **Experiments** — Side-by-side cohort comparison, metric/latency Altair charts, and per-question trace inspection.
+  5. **Agentic Search** — Mode B workflow execution with Evidence Inspection, Failure Diagnosis, Repair History, Initial vs. Accepted Evidence, Citations, and Budget Consumption.
+  6. **Workflow Trace** — Chronological step-by-step trace viewer (`WorkflowStep` + `RepairAttempt` payloads).
+  7. **Agentic Experiments** — Side-by-side Fixed RAG vs. Always-On Iterative RAG vs. Evidence-Repair RAG comparison, paired stats, and human grading rubric.
+  8. **Ablation Analysis** — Full Evidence-Repair RAG vs. Ablations 1–5 delta charts and impact tables.
+  9. **Budget Analysis** — Repair attempts, retrieval/reranking/LLM calls, latency percentiles (avg/median/P95), token telemetry, and normalized internal cost scores.
 
 ---
 
@@ -233,6 +245,18 @@ ollama serve
 | `POST` | `/experiments/run` | Run retrieval experiment and save traces |
 | `GET` | `/experiments` | List saved experiments |
 | `GET` | `/experiments/{experiment_id}` | Get full experiment config, metrics, and traces |
+| `POST` | `/agentic/inspect` | Retrieve passages and inspect evidence sufficiency |
+| `POST` | `/agentic/diagnose` | Inspect sufficiency and diagnose retrieval failure |
+| `POST` | `/repair/execute` | Execute a validated targeted repair action |
+| `POST` | `/agentic/answer` | Execute complete bounded 11-step Evidence-Repair workflow |
+| `GET` | `/agentic/workflows` | List persisted agentic workflows |
+| `GET` | `/agentic/workflows/{workflow_id}` | Retrieve full persisted workflow details |
+| `GET` | `/agentic/workflows/{workflow_id}/trace` | Retrieve chronological workflow steps and repair attempts |
+| `POST` | `/experiments/agentic/run` | Run Fixed / Always-On / Evidence-Repair / Ablation 1–5 experiment |
+| `GET` | `/experiments/agentic` | List saved Phase 15 agentic experiments |
+| `GET` | `/experiments/agentic/compare` | Paired statistical comparison across agentic experiments |
+| `GET` | `/experiments/agentic/{experiment_id}` | Get full agentic experiment config, metrics, and traces |
+| `POST` | `/experiments/agentic/{experiment_id}/grades` | Submit human evaluation rubric annotations |
 
 ### Example Payloads
 
@@ -343,20 +367,30 @@ All evaluation metrics are computed deterministically in `backend/app/services/e
 - **Character-based chunking:** Splits by character window (`CHUNK_SIZE`, `CHUNK_OVERLAP`) rather than semantic/layout-aware boundaries; `Experiment` records active global `Settings` chunk parameters rather than historical per-document chunk settings.
 - **In-memory BM25 index:** Rebuilt from SQLite `chunks` on startup, upload, and deletion (well-suited for local/medium corpora, not distributed sharding).
 - **Single-user local SQLite:** Designed for local reproducibility and portfolio evaluation, not concurrent multi-tenant writes.
-- **Deferred Phase 13–15 metrics:** Answer-level and abstention fields (`generated_answer`, `answer_correctness`, `faithfulness`, `citation_correctness`, `abstention_result`) are stored as `null` placeholders until Phases 13–15 are implemented.
+- **Deferred / Supplementary Metrics:** Automated answer-quality metrics (`answer_correctness`, `faithfulness`, `citation_correctness`, `answer_completeness`) use deterministic lexical/claim scoring against `expected_answer` and `accepted_evidence`; human grading rubrics (`POST /experiments/agentic/{id}/grades`) and optional supplementary LLM-as-a-judge are supported alongside them.
 
 ---
 
-## 13. Future Evidence-Repair Capabilities (Phases 9–15 Roadmap)
+## 13. Agentic Evidence-Repair Capabilities & Evaluation Commands (Phases 9–15)
 
-> **Status:** **Planned future work — NOT implemented yet.**
+> **Status:** **Implemented and verified (Phases 9–15).**
 
-The current architecture is intentionally decoupled so Phases 9–15 can plug into `RetrievalService`, `GenerationService`, and `evaluation_service` without rewriting Phases 0–8 (Mode A: Standard RAG remains preserved):
+1. **Phase 9 — Evidence Inspector (`evidence_inspector.py`, `POST /agentic/inspect`):** Inspects retrieved evidence sufficiency across relevance, coverage, completeness, duplicates, and contradictions (`heuristic`, `llm`, `combined`).
+2. **Phase 10 — Failure Diagnoser (`failure_diagnoser.py`, `POST /agentic/diagnose`):** Classifies retrieval failures across the 7-category taxonomy (`keyword_mismatch`, `semantic_retrieval_failure`, `keyword_retrieval_failure`, `ranking_failure`, `multi_part_question`, `insufficient_context`, `potentially_unavailable`).
+3. **Phase 11 — Targeted Repair Planner & Executor (`repair_planner.py`, `repair_executor.py`, `POST /repair/execute`):** Executes 7+1 targeted repairs reusing `RetrievalService` and `RerankingService`.
+4. **Phase 12 — Agentic Orchestrator (`agentic_orchestrator.py`, `POST /agentic/answer`):** Coordinates the 11-step Evidence-Repair state machine with persistent SQLite traces.
+5. **Phase 13 — Evidence Verifier (`evidence_verifier.py`):** Compares before/after evidence across 7 dimensions, rejects degraded repairs, and enforces 6 stopping conditions and 5 honest abstention reasons.
+6. **Phase 14 — Budget Controller (`budget_controller.py`):** Enforces hard resource caps, tracks observed usage + Ollama token telemetry separately from `estimated_internal_cost`.
+7. **Phase 15 — Agentic Evaluation & Dashboard (`agentic_evaluation_service.py`, `agentic_metrics.py`, `POST /experiments/agentic/run`):** Evaluates Fixed RAG vs. Always-On Iterative RAG vs. Evidence-Repair RAG + Ablations 1–5 across Validation and Held-Out Test splits, with 5 new Streamlit views.
 
-1. **Phase 9 — Evidence Inspector (`evidence_inspector.py`, `POST /agentic/inspect`):** Inspects retrieved evidence sufficiency (deterministic checks + optional Ollama JSON assessment).
-2. **Phase 10 — Failure Diagnoser (`failure_diagnoser.py`, `POST /agentic/diagnose`):** Classifies retrieval failures using the taxonomy already prepared in Update 2 (`keyword_mismatch`, `semantic_retrieval_failure`, `ranking_failure`, `multi_part_question`, `insufficient_context`, `potentially_unavailable`).
-3. **Phase 11 — Targeted Repair Planner & Executor (`repair_planner.py`, `repair_executor.py`, `POST /repair/execute`):** Applies targeted repairs (query rewrite, sub-question decomposition, strategy switching/RRF, top-k expansion) reusing `RetrievalService`.
-4. **Phase 12 — Agentic Orchestrator (`agentic_orchestrator.py`, `POST /agentic/answer`):** Coordinates the stateful repair loop with SQLite workflow traces and hard safety limits.
-5. **Phase 13 — Evidence Verifier (`evidence_verifier.py`):** Compares before/after evidence quality and enforces abstention when evidence remains insufficient.
-6. **Phase 14 — Budget Controller (`budget_controller.py`):** Enforces token, latency, LLM-call, and repair-attempt budgets.
-7. **Phase 15 — Agentic Evaluation & Dashboard (`POST /experiments/agentic/run`):** Evaluates Fixed vs. Always-On Iterative vs. Evidence-Repair RAG + ablations and adds 5 agentic views to the modular Streamlit frontend.
+### Reproducible Phase 15 Commands
+```powershell
+# 1. Seed multi-document Validation & Held-Out Test splits (all 8 question categories)
+.\.venv\Scripts\python.exe scripts/create_agentic_eval_datasets.py --reset
+
+# 2. Tune thresholds strictly on the Validation Split
+.\.venv\Scripts\python.exe scripts/tune_validation_thresholds.py
+
+# 3. Run Fixed vs Always-On vs Evidence-Repair + Ablations 1-5 on Held-Out Test Split
+.\.venv\Scripts\python.exe scripts/run_phase15_evaluation.py --strategy hybrid --top-k 3
+```

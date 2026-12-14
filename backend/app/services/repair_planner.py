@@ -415,12 +415,13 @@ class RepairPlanner:
             if fallback_action not in ordered and fallback_action not in secondary_pool:
                 secondary_pool.append(fallback_action)
 
-        secondary_pool.sort(
-            key=lambda act: self._budget_controller.estimate_action_cost(
-                act.value,
-                use_rerank=ctx.reranked,
+        if self._budget_controller.enabled:
+            secondary_pool.sort(
+                key=lambda act: self._budget_controller.estimate_action_cost(
+                    act.value,
+                    use_rerank=ctx.reranked,
+                )
             )
-        )
         ordered.extend(secondary_pool)
         return ordered
 
@@ -478,7 +479,8 @@ class RepairPlanner:
             structurally_available.append(action)
 
             if (
-                action in _LLM_DEPENDENT_ACTIONS
+                controller.enabled
+                and action in _LLM_DEPENDENT_ACTIONS
                 and ctx.remaining_llm_calls is not None
                 and ctx.remaining_llm_calls <= 0
             ):
@@ -489,7 +491,8 @@ class RepairPlanner:
                     action, diagnosis, inspection_result, ctx, settings
                 )
                 if (
-                    action == RepairActionType.QUERY_DECOMPOSITION
+                    controller.enabled
+                    and action == RepairActionType.QUERY_DECOMPOSITION
                     and ctx.budget_state.remaining_llm_calls <= 0
                 ):
                     params["use_llm"] = False
@@ -743,7 +746,11 @@ class RepairPlanner:
             diagnosis=diagnosis,
             default_top_k=settings.default_top_k,
         )
-        if ctx.remaining_attempts is not None and ctx.remaining_attempts <= 0:
+        if (
+            self._budget_controller.enabled
+            and ctx.remaining_attempts is not None
+            and ctx.remaining_attempts <= 0
+        ):
             raise NoRepairActionAvailableError(
                 "No repair attempts remaining in workflow budget.",
                 blocked_by_budget=True,
@@ -773,7 +780,11 @@ class RepairPlanner:
         out_tok: int | None = None
 
         if active_mode in ("llm_assisted", "combined"):
-            if ctx.remaining_llm_calls is not None and ctx.remaining_llm_calls <= 0:
+            if (
+                self._budget_controller.enabled
+                and ctx.remaining_llm_calls is not None
+                and ctx.remaining_llm_calls <= 0
+            ):
                 fallback_used = True
                 fallback_reason = "No LLM calls remaining in budget; used rule-based policy."
             else:

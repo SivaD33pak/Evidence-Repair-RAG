@@ -359,3 +359,144 @@ class RagApiClient:
     def get_experiment(self, experiment_id: str) -> dict[str, Any]:
         """Fetch full experiment config, metrics, and traces (`GET /experiments/{id}`)."""
         return self._request("GET", f"/experiments/{experiment_id}")
+
+    # --- Agentic Workflows (Phases 9-14) ---
+    def run_agentic_answer(
+        self,
+        *,
+        query: str,
+        retrieval_strategy: str = "hybrid",
+        top_k: int = 5,
+        enable_reranking: bool = False,
+        enable_repair: bool = True,
+        dense_weight: float | None = None,
+        bm25_weight: float | None = None,
+        rrf_constant: int | None = None,
+        inspection_mode: str | None = None,
+        diagnosis_mode: str | None = None,
+        planner_mode: str | None = None,
+        use_extractive_fallback: bool = True,
+    ) -> dict[str, Any]:
+        """Execute full Evidence-Repair RAG workflow (`POST /agentic/answer`)."""
+        payload: dict[str, Any] = {
+            "query": query,
+            "retrieval_strategy": retrieval_strategy,
+            "top_k": top_k,
+            "enable_reranking": enable_reranking,
+            "enable_repair": enable_repair,
+            "use_extractive_fallback": use_extractive_fallback,
+        }
+        if retrieval_strategy == "hybrid":
+            if dense_weight is not None:
+                payload["dense_weight"] = dense_weight
+            if bm25_weight is not None:
+                payload["bm25_weight"] = bm25_weight
+        if retrieval_strategy == "rrf" and rrf_constant is not None:
+            payload["rrf_constant"] = rrf_constant
+        if inspection_mode:
+            payload["inspection_mode"] = inspection_mode
+        if diagnosis_mode:
+            payload["diagnosis_mode"] = diagnosis_mode
+        if planner_mode:
+            payload["planner_mode"] = planner_mode
+        return self._request(
+            "POST",
+            "/agentic/answer",
+            json=payload,
+            timeout=self.long_timeout,
+        )
+
+    def list_workflows(
+        self,
+        *,
+        limit: int = 50,
+        workflow_status: str | None = None,
+    ) -> dict[str, Any]:
+        """List stored workflows (`GET /agentic/workflows`)."""
+        params: dict[str, Any] = {"limit": limit}
+        if workflow_status:
+            params["workflow_status"] = workflow_status
+        return self._request("GET", "/agentic/workflows", params=params)
+
+    def get_workflow(self, workflow_id: str) -> dict[str, Any]:
+        """Fetch full workflow detail (`GET /agentic/workflows/{id}`)."""
+        return self._request("GET", f"/agentic/workflows/{workflow_id}")
+
+    def get_workflow_trace(self, workflow_id: str) -> dict[str, Any]:
+        """Fetch chronological workflow steps (`GET /agentic/workflows/{id}/trace`)."""
+        return self._request("GET", f"/agentic/workflows/{workflow_id}/trace")
+
+    # --- Phase 15 Agentic Experiments & Comparisons ---
+    def run_agentic_experiment(
+        self,
+        *,
+        dataset_id: str,
+        system_type: str = "evidence_repair",
+        split_name: str = "unspecified",
+        retrieval_strategy: str = "hybrid",
+        top_k: int = 3,
+        reranking_enabled: bool = False,
+        dense_weight: float | None = None,
+        bm25_weight: float | None = None,
+        rrf_constant: int | None = None,
+        use_extractive_fallback: bool = True,
+        enable_llm_judge: bool = False,
+    ) -> dict[str, Any]:
+        """Run Fixed / Always-On / Evidence-Repair / Ablation (`POST /experiments/agentic/run`)."""
+        payload: dict[str, Any] = {
+            "dataset_id": dataset_id,
+            "system_type": system_type,
+            "split_name": split_name,
+            "retrieval_strategy": retrieval_strategy,
+            "top_k": top_k,
+            "reranking_enabled": reranking_enabled,
+            "use_extractive_fallback": use_extractive_fallback,
+            "enable_llm_judge": enable_llm_judge,
+        }
+        if retrieval_strategy == "hybrid":
+            if dense_weight is not None:
+                payload["dense_weight"] = dense_weight
+            if bm25_weight is not None:
+                payload["bm25_weight"] = bm25_weight
+        if retrieval_strategy == "rrf" and rrf_constant is not None:
+            payload["rrf_constant"] = rrf_constant
+        return self._request(
+            "POST",
+            "/experiments/agentic/run",
+            json=payload,
+            timeout=self.long_timeout,
+        )
+
+    def list_agentic_experiments(self) -> dict[str, Any]:
+        """List saved Phase 15 experiments (`GET /experiments/agentic`)."""
+        return self._request("GET", "/experiments/agentic")
+
+    def get_agentic_experiment(self, experiment_id: str) -> dict[str, Any]:
+        """Fetch full Phase 15 experiment (`GET /experiments/agentic/{id}`)."""
+        return self._request("GET", f"/experiments/agentic/{experiment_id}")
+
+    def compare_agentic_experiments(
+        self,
+        experiment_ids: list[str],
+        *,
+        baseline_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run paired comparisons (`GET /experiments/agentic/compare`)."""
+        params: list[tuple[str, str]] = [("ids", eid) for eid in experiment_ids]
+        if baseline_id:
+            params.append(("baseline_id", baseline_id))
+        return self._request("GET", "/experiments/agentic/compare", params=params)
+
+    def submit_agentic_human_grades(
+        self,
+        experiment_id: str,
+        *,
+        reviewer: str,
+        grades: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Submit human grading annotations (`POST /experiments/agentic/{id}/grades`)."""
+        return self._request(
+            "POST",
+            f"/experiments/agentic/{experiment_id}/grades",
+            json={"reviewer": reviewer, "grades": grades},
+        )

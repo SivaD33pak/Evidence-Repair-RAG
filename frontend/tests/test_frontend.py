@@ -13,6 +13,9 @@ from streamlit.testing.v1 import AppTest
 
 from frontend.components.api_client import BackendAPIError, RagApiClient, resolve_backend_url
 from frontend.components.charts import (
+    build_ablation_delta_chart,
+    build_agentic_system_comparison_chart,
+    build_budget_efficiency_chart,
     build_latency_comparison_chart,
     build_metric_comparison_chart,
     build_rank_vs_relevance_chart,
@@ -388,6 +391,106 @@ def test_all_four_pages_render_without_exception_via_mock_client() -> None:
                 ],
             }
 
+        def list_workflows(self, **_kwargs):
+            return {
+                "workflows": [
+                    {
+                        "workflow_id": "wf_1",
+                        "original_query": "Test query",
+                        "workflow_status": "completed",
+                        "repair_attempt_count": 1,
+                    }
+                ],
+                "total": 1,
+            }
+
+        def get_workflow_trace(self, _wf_id: str):
+            return {
+                "workflow_id": "wf_1",
+                "original_query": "Test query",
+                "workflow_status": "completed",
+                "steps": [
+                    {
+                        "step_index": 1,
+                        "step_name": "create_workflow",
+                        "status": "completed",
+                        "duration_ms": 1.0,
+                        "input_payload": {},
+                        "output_payload": {},
+                    }
+                ],
+            }
+
+        def list_agentic_experiments(self):
+            base = {
+                "experiment_id": "aexp_1",
+                "system_type": "evidence_repair",
+                "ablation_component": None,
+                "dataset_id": "ds_1",
+                "dataset_name": "Demo Eval",
+                "split_name": "held_out_test",
+                "aggregate_metrics": {
+                    "question_count": 1,
+                    "avg_recall_at_k": 1.0,
+                    "mrr": 1.0,
+                    "evidence_coverage": 1.0,
+                    "answer_correctness": 0.9,
+                    "faithfulness": 1.0,
+                    "appropriate_abstention": 1.0,
+                },
+                "reliability_metrics": {
+                    "failure_recovery_rate": 1.0,
+                    "unsupported_answer_rate": 0.0,
+                },
+                "efficiency_metrics": {
+                    "question_count": 1,
+                    "avg_latency_ms": 12.0,
+                    "median_latency_ms": 12.0,
+                    "p95_latency_ms": 12.0,
+                    "total_retrieval_calls": 2,
+                    "total_reranking_calls": 0,
+                    "total_repair_attempts": 1,
+                    "total_llm_calls": 1,
+                    "tokens_available_count": 0,
+                    "avg_estimated_internal_cost": 1.5,
+                    "total_estimated_internal_cost": 1.5,
+                },
+                "created_at": "2026-12-14T10:00:00Z",
+            }
+            ab = {
+                **base,
+                "experiment_id": "aexp_2",
+                "system_type": "ablation_no_inspector",
+                "ablation_component": "Evidence Inspector",
+            }
+            return {"experiments": [base, ab], "total": 2}
+
+        def get_agentic_experiment(self, _eid: str):
+            summary = self.list_agentic_experiments()["experiments"][0]
+            return {
+                **summary,
+                "question_results": [
+                    {
+                        "question_id": "q_1",
+                        "question_text": "What is min CGPA?",
+                        "benchmark_category": "direct_factual",
+                        "workflow_id": "wf_1",
+                        "repair_triggered": False,
+                        "repair_succeeded": None,
+                        "final_retrieval_metrics": {"recall_at_k": 1.0, "evidence_coverage": 1.0},
+                        "answer_correctness": 0.9,
+                        "faithfulness": 1.0,
+                        "abstained": False,
+                        "latency_ms": 12.0,
+                        "generated_answer": "7.0",
+                        "expected_answer": "7.0",
+                    }
+                ],
+            }
+
+        def compare_agentic_experiments(self, _ids, baseline_id=None):
+            return {"experiments": [], "paired_comparisons": []}
+
     import streamlit as st
 
     fake_client = _FakeClient()
@@ -397,6 +500,11 @@ def test_all_four_pages_render_without_exception_via_mock_client() -> None:
         FRONTEND_DIR / "pages" / "search.py",
         FRONTEND_DIR / "pages" / "evaluation.py",
         FRONTEND_DIR / "pages" / "experiments.py",
+        FRONTEND_DIR / "pages" / "agentic_search.py",
+        FRONTEND_DIR / "pages" / "workflow_trace.py",
+        FRONTEND_DIR / "pages" / "agentic_experiments.py",
+        FRONTEND_DIR / "pages" / "ablation_analysis.py",
+        FRONTEND_DIR / "pages" / "budget_analysis.py",
     ]
     with patch("frontend.components.ui_helpers.RagApiClient", return_value=fake_client):
         for page_path in page_files:
@@ -404,3 +512,29 @@ def test_all_four_pages_render_without_exception_via_mock_client() -> None:
             at.run(timeout=15)
             assert not at.exception, f"Page {page_path.name} raised: {at.exception}"
     st.cache_data.clear()
+
+
+def test_phase15_chart_builders_handle_empty_and_real_data() -> None:
+    """Phase 15 Altair chart builders must handle empty and valid inputs cleanly."""
+    assert build_agentic_system_comparison_chart([]) is None
+    assert build_ablation_delta_chart(None, []) is None
+    assert build_budget_efficiency_chart([]) is None
+
+    full = {
+        "experiment_id": "aexp_full",
+        "system_type": "evidence_repair",
+        "aggregate_metrics": {"avg_recall_at_k": 0.9, "evidence_coverage": 0.9},
+        "reliability_metrics": {"failure_recovery_rate": 0.8},
+        "efficiency_metrics": {"avg_estimated_internal_cost": 2.0, "avg_latency_ms": 15.0},
+    }
+    ab = {
+        "experiment_id": "aexp_ab1",
+        "system_type": "ablation_no_inspector",
+        "ablation_component": "Evidence Inspector",
+        "aggregate_metrics": {"avg_recall_at_k": 0.7, "evidence_coverage": 0.7},
+        "reliability_metrics": {"failure_recovery_rate": 0.5},
+        "efficiency_metrics": {"avg_estimated_internal_cost": 3.0, "avg_latency_ms": 25.0},
+    }
+    assert build_agentic_system_comparison_chart([full, ab]) is not None
+    assert build_ablation_delta_chart(full, [ab]) is not None
+    assert build_budget_efficiency_chart([full, ab]) is not None

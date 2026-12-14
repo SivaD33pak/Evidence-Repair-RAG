@@ -11,11 +11,17 @@ from backend.app.models.chunk import Chunk
 from backend.app.models.dataset import Dataset
 from backend.app.models.document import Document
 from backend.app.models.question import Question
-from backend.app.schemas.dataset import Answerability, FailureCategory, QuestionType
+from backend.app.schemas.dataset import (
+    Answerability,
+    BenchmarkCategory,
+    FailureCategory,
+    QuestionType,
+)
 
 ALLOWED_ANSWERABILITY: frozenset[str] = frozenset(get_args(Answerability))
 ALLOWED_FAILURE_CATEGORIES: frozenset[str] = frozenset(get_args(FailureCategory))
 ALLOWED_QUESTION_TYPES: frozenset[str] = frozenset(get_args(QuestionType))
+ALLOWED_BENCHMARK_CATEGORIES: frozenset[str] = frozenset(get_args(BenchmarkCategory))
 
 
 class DatasetNotFoundError(Exception):
@@ -160,6 +166,7 @@ def add_question(
     failure_category: str = "none",
     question_type: str | None = None,
     document_collection_id: str | None = None,
+    benchmark_category: str | None = None,
 ) -> Question:
     """Validate chunk references and labels, then add a question to a dataset."""
     dataset = get_dataset(db, dataset_id)
@@ -177,6 +184,11 @@ def add_question(
     if question_type is not None:
         validated_type = _validate_enum_value(
             question_type, ALLOWED_QUESTION_TYPES, "question_type"
+        )
+    validated_benchmark_cat: str | None = None
+    if benchmark_category is not None:
+        validated_benchmark_cat = _validate_enum_value(
+            benchmark_category, ALLOWED_BENCHMARK_CATEGORIES, "benchmark_category"
         )
 
     effective_collection_id = _clean_optional_str(document_collection_id)
@@ -201,6 +213,7 @@ def add_question(
         failure_category=validated_failure,
         question_type=validated_type,
         document_collection_id=effective_collection_id,
+        benchmark_category=validated_benchmark_cat,
     )
     db.add(question)
     db.commit()
@@ -220,6 +233,7 @@ def update_question(
     failure_category: str | None = None,
     question_type: str | None = None,
     document_collection_id: str | None = None,
+    benchmark_category: str | None = None,
     provided_fields: set[str] | None = None,
 ) -> Question:
     """Update a question's text, relevant chunks, and preparation metadata."""
@@ -244,6 +258,7 @@ def update_question(
             ("failure_category", failure_category),
             ("question_type", question_type),
             ("document_collection_id", document_collection_id),
+            ("benchmark_category", benchmark_category),
         )
         if val is not None
     }
@@ -283,6 +298,15 @@ def update_question(
 
     if "document_collection_id" in fields_set:
         question.document_collection_id = _clean_optional_str(document_collection_id)
+
+    if "benchmark_category" in fields_set:
+        question.benchmark_category = (
+            _validate_enum_value(
+                benchmark_category, ALLOWED_BENCHMARK_CATEGORIES, "benchmark_category"
+            )
+            if benchmark_category is not None
+            else None
+        )
 
     effective_collection_id = (
         question.document_collection_id or dataset.document_collection_id
