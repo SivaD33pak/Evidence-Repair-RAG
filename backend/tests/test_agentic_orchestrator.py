@@ -556,6 +556,7 @@ def test_orchestrator_abstains_honestly_when_no_actions_remain(
     retrieval = _StubRetrievalService(by_strategy={"hybrid": []})
     cfg = Settings(
         max_repair_attempts=10,
+        max_consecutive_no_improvement=10,
         max_llm_calls=6,
         agentic_cross_strategy_probes=False,
         repair_llm_enabled=False,
@@ -575,6 +576,7 @@ def test_orchestrator_abstains_honestly_when_no_actions_remain(
     )
 
     assert resp.workflow_status == WorkflowStatus.ABSTAINED
+    assert resp.stop_reason == "no_valid_action"
     assert resp.abstention_reason == "evidence_not_found"
     assert "abstain" in resp.final_answer.lower()
     assert resp.citations == []
