@@ -136,16 +136,34 @@ _NUMBER_CONTEXT_PATTERN = re.compile(
 _GENERIC_CORPUS_TOKENS = frozenset(
     {
         "academic",
+        "after",
+        "before",
         "campus",
+        "code",
         "college",
         "document",
+        "down",
+        "each",
+        "every",
+        "over",
+        "page",
+        "per",
         "policy",
         "program",
+        "ref",
+        "rev",
         "rule",
         "rules",
+        "section",
+        "step",
         "student",
         "students",
+        "under",
         "university",
+        "until",
+        "up",
+        "version",
+        "within",
     }
 )
 
@@ -352,7 +370,7 @@ def _extract_number_contexts(text: str) -> list[tuple[str, frozenset[str]]]:
 
 
 def _detect_contradictions(audits: list[_ChunkAudit]) -> list[str]:
-    """Detect deterministic numeric or polarity contradictions across unique chunks."""
+    """Detect deterministic numeric or polarity contradictions across supporting chunks."""
     candidates = [a for a in audits if not a.is_duplicate and a.is_meaningful]
     notes: list[str] = []
 
@@ -396,7 +414,7 @@ def _detect_contradictions(audits: list[_ChunkAudit]) -> list[str]:
                     if l_num == r_num:
                         continue
                     shared_metric = l_ctx & r_ctx
-                    if shared_metric:
+                    if len(shared_metric) >= 2:
                         conflict_pair = (l_num, r_num, ", ".join(sorted(shared_metric)[:3]))
                         break
                 if conflict_pair is not None:
@@ -573,7 +591,7 @@ def audit_evidence_chunks(
     if duplicate_count > 0 and len(unique_quality) <= 1 and len(aspects) >= 2:
         quality_issues.append("Low evidence diversity for a multi-aspect query.")
 
-    contradiction_notes = _detect_contradictions(audits)
+    contradiction_notes = _detect_contradictions(supporting_audits)
     has_contradictions = bool(contradiction_notes)
 
     diversity_factor = 1.0
